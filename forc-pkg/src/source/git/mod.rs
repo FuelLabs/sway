@@ -835,6 +835,13 @@ mod local_repo_tests {
         (dir, url, first.to_string(), second.to_string())
     }
 
+    /// These tests write to the user `.forc` directory, so `HOME` must not change under them.
+    fn lock_home_dir() -> std::sync::MutexGuard<'static, ()> {
+        crate::source::HOME_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Remove the checkouts that a test made for the given package name.
     fn remove_checkouts(name: &str, repo: &Url) {
         let _ = fs::remove_dir_all(git_checkouts_directory().join(git_repo_dir_name(name, repo)));
@@ -842,6 +849,7 @@ mod local_repo_tests {
 
     #[test]
     fn pin_and_fetch_the_tip_of_a_tag() {
+        let _home_lock = lock_home_dir();
         let name = "forc-pkg-test-git-tag-tip";
         let (_dir, repo, _first, second) = local_repo();
         let source = Source {
@@ -861,6 +869,7 @@ mod local_repo_tests {
 
     #[test]
     fn pin_the_tip_of_a_branch_and_of_the_default_branch() {
+        let _home_lock = lock_home_dir();
         let name = "forc-pkg-test-git-branch-tip";
         let (_dir, repo, _first, second) = local_repo();
 
@@ -878,6 +887,7 @@ mod local_repo_tests {
 
     #[test]
     fn fetch_a_pinned_commit_that_is_not_the_tip() {
+        let _home_lock = lock_home_dir();
         let name = "forc-pkg-test-git-not-tip";
         let (_dir, repo, first, _second) = local_repo();
         let pinned = Pinned {

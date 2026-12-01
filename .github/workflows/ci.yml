@@ -237,6 +237,8 @@ jobs:
         run: |
           cargo uninstall forc-mcp || true
           rm -f "${CARGO_HOME:-$HOME/.cargo}/bin/forc-mcp"
+          cargo uninstall forc-publish || true
+          rm -f "${CARGO_HOME:-$HOME/.cargo}/bin/forc-publish"
           for dir in ./forc-plugins/*/; do
                 cargo install --locked --path "$dir"
           done

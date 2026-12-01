@@ -13,6 +13,11 @@ mod member;
 pub mod path;
 pub mod reg;
 
+/// Held by each test that changes the `HOME` variable and by each test that reads the user `.forc`
+/// directory, so that a test never sees the temporary home directory of another test.
+#[cfg(test)]
+pub(crate) static HOME_DIR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use self::git::Url;
 use crate::manifest::GenericManifestFile;
 use crate::{
