@@ -1157,11 +1157,13 @@ impl std::ops::Deref for WorkspaceManifestFile {
     }
 }
 
+/// The folder of the `std` package in the sway repository.
+const SWAY_STD_FOLDER: &str = "sway-lib-std";
+
 /// Returns `true` if the `Forc.toml` at `path` is a match for a search for the package `pkg_name`.
 fn is_manifest_of_pkg(path: &Path, pkg_name: &str) -> bool {
     use crate::source::reg::REG_DIR_NAME;
     use sway_types::constants::STD;
-    const SWAY_STD_FOLDER: &str = "sway-lib-std";
     let Ok(manifest) = PackageManifest::from_file(path) else {
         return false;
     };
@@ -1189,6 +1191,16 @@ fn manifest_files_within(dir: &Path) -> impl Iterator<Item = PathBuf> {
 ///
 /// Returns the path to the package on success, or `None` in the case it could not be found.
 pub fn find_within(dir: &Path, pkg_name: &str) -> Option<PathBuf> {
+    // The most frequent search is for `std` in a checkout of the sway repository, which holds
+    // more than a thousand manifests. Look in its known folder before a walk of the directory.
+    if pkg_name == sway_types::constants::STD {
+        let path = dir
+            .join(SWAY_STD_FOLDER)
+            .join(constants::MANIFEST_FILE_NAME);
+        if path.is_file() && is_manifest_of_pkg(&path, pkg_name) {
+            return Some(path);
+        }
+    }
     manifest_files_within(dir).find(|path| is_manifest_of_pkg(path, pkg_name))
 }
 
