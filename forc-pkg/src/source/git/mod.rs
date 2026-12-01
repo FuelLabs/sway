@@ -546,6 +546,60 @@ pub fn commit_path(name: &str, repo: &Url, commit_hash: &str) -> PathBuf {
         .join(commit_hash)
 }
 
+/// Give the package `name` a checkout of the pinned commit that is a copy of the checkout of
+/// `sibling`, a package from the same repository at the same commit.
+///
+/// The copy needs no access to the remote. Does nothing if the checkout of `name` exists. On an
+/// error there is no checkout of `name`, and [fetch] can get the commit from the remote.
+pub(crate) fn checkout_from_sibling(name: &str, sibling: &str, pinned: &Pinned) -> Result<()> {
+    let path = commit_path(name, &pinned.source.repo, &pinned.commit_hash);
+    let sibling_path = commit_path(sibling, &pinned.source.repo, &pinned.commit_hash);
+    // Co-ordinate access to the two git checkout directories using advisory file locks.
+    let mut lock = forc_util::path_lock(&path)?;
+    let _guard = lock.write()?;
+    if path.exists() {
+        return Ok(());
+    }
+    let sibling_lock = forc_util::path_lock(&sibling_path)?;
+    let _sibling_guard = sibling_lock.read()?;
+    // Copy to a temporary directory first, so that an incomplete copy is never used as a checkout.
+    let tmp_path = path.with_extension(format!("tmp-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_path);
+    let copied =
+        copy_dir(&sibling_path, &tmp_path).and_then(|()| Ok(fs::rename(&tmp_path, &path)?));
+    if copied.is_err() {
+        let _ = fs::remove_dir_all(&tmp_path);
+    }
+    copied
+}
+
+/// Copy the directories, the files and the symbolic links of `from` into the new directory `to`.
+fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+    for entry in walkdir::WalkDir::new(from) {
+        let entry = entry?;
+        let target = to.join(entry.path().strip_prefix(from)?);
+        let file_type = entry.file_type();
+        if file_type.is_dir() {
+            fs::create_dir_all(&target)?;
+        } else if file_type.is_symlink() {
+            copy_symlink(entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn copy_symlink(from: &Path, to: &Path) -> Result<()> {
+    Ok(std::os::unix::fs::symlink(fs::read_link(from)?, to)?)
+}
+
+#[cfg(not(unix))]
+fn copy_symlink(from: &Path, _to: &Path) -> Result<()> {
+    bail!("cannot copy the symbolic link {}", from.display())
+}
+
 /// Fetch the repo at the given git package's URL and checkout the pinned commit.
 ///
 /// Returns the location of the checked out commit.

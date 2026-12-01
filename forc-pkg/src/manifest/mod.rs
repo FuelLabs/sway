@@ -1157,37 +1157,51 @@ impl std::ops::Deref for WorkspaceManifestFile {
     }
 }
 
+/// Returns `true` if the `Forc.toml` at `path` is a match for a search for the package `pkg_name`.
+fn is_manifest_of_pkg(path: &Path, pkg_name: &str) -> bool {
+    use crate::source::reg::REG_DIR_NAME;
+    use sway_types::constants::STD;
+    const SWAY_STD_FOLDER: &str = "sway-lib-std";
+    let Ok(manifest) = PackageManifest::from_file(path) else {
+        return false;
+    };
+    // If the package is STD, make sure it is coming from correct folder.
+    // That is either sway-lib-std, by fetching the sway repo (for std added as git dependency)
+    // or from registry folder (for std added as a registry dependency).
+    (manifest.project.name == pkg_name && pkg_name != STD)
+        || (manifest.project.name == STD
+            && path.components().any(|comp| {
+                comp.as_os_str() == SWAY_STD_FOLDER || comp.as_os_str() == REG_DIR_NAME
+            }))
+}
+
+/// The path of each `Forc.toml` within the given directory.
+fn manifest_files_within(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    walkdir::WalkDir::new(dir).into_iter().filter_map(|entry| {
+        entry
+            .ok()
+            .filter(|entry| entry.path().ends_with(constants::MANIFEST_FILE_NAME))
+            .map(|entry| entry.path().to_path_buf())
+    })
+}
+
 /// Attempt to find a `Forc.toml` with the given project name within the given directory.
 ///
 /// Returns the path to the package on success, or `None` in the case it could not be found.
 pub fn find_within(dir: &Path, pkg_name: &str) -> Option<PathBuf> {
-    use crate::source::reg::REG_DIR_NAME;
-    use sway_types::constants::STD;
-    const SWAY_STD_FOLDER: &str = "sway-lib-std";
-    walkdir::WalkDir::new(dir)
-        .into_iter()
-        .filter_map(|entry| {
-            entry
-                .ok()
-                .filter(|entry| entry.path().ends_with(constants::MANIFEST_FILE_NAME))
-        })
-        .find_map(|entry| {
-            let path = entry.path();
-            let manifest = PackageManifest::from_file(path).ok()?;
-            // If the package is STD, make sure it is coming from correct folder.
-            // That is either sway-lib-std, by fetching the sway repo (for std added as git dependency)
-            // or from registry folder (for std added as a registry dependency).
-            if (manifest.project.name == pkg_name && pkg_name != STD)
-                || (manifest.project.name == STD
-                    && path.components().any(|comp| {
-                        comp.as_os_str() == SWAY_STD_FOLDER || comp.as_os_str() == REG_DIR_NAME
-                    }))
-            {
-                Some(path.to_path_buf())
-            } else {
-                None
-            }
-        })
+    manifest_files_within(dir).find(|path| is_manifest_of_pkg(path, pkg_name))
+}
+
+/// Returns `true` if a search for the package `pkg_name` within `dir` has exactly one match, and
+/// that match is the package in the directory `pkg_dir`.
+///
+/// When this holds, [find_within] gives the package in `pkg_dir` for each copy of `dir`.
+pub fn is_only_match_within(dir: &Path, pkg_name: &str, pkg_dir: &Path) -> bool {
+    let mut matches = manifest_files_within(dir).filter(|path| is_manifest_of_pkg(path, pkg_name));
+    let (Some(first), None) = (matches.next(), matches.next()) else {
+        return false;
+    };
+    first.parent() == Some(pkg_dir)
 }
 
 /// The same as [find_within], but returns the package's project directory.
@@ -1810,5 +1824,35 @@ mod tests {
             err.to_string(),
             format!("Dependency \"lib_contract\" collides with project name.")
         )
+    }
+
+    #[test]
+    fn only_match_within() {
+        fn write_pkg(dir: &Path, name: &str) {
+            std::fs::create_dir_all(dir).unwrap();
+            let manifest = format!(
+                "[project]\nauthors = [\"forc\"]\nentry = \"lib.sw\"\nlicense = \"Apache-2.0\"\nname = \"{name}\"\n"
+            );
+            std::fs::write(dir.join("Forc.toml"), manifest).unwrap();
+        }
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        write_pkg(&root.join("one"), "one");
+        write_pkg(&root.join("two"), "two");
+        write_pkg(&root.join("nested/two"), "two");
+
+        // One package has the name, and it is the package in the given directory.
+        assert!(is_only_match_within(&root, "one", &root.join("one")));
+        // One package has the name, and it is in a different directory.
+        assert!(!is_only_match_within(&root, "one", &root.join("two")));
+        // Two packages have the name.
+        assert!(!is_only_match_within(&root, "two", &root.join("two")));
+        assert!(!is_only_match_within(
+            &root,
+            "two",
+            &root.join("nested/two")
+        ));
+        // No package has the name.
+        assert!(!is_only_match_within(&root, "three", &root.join("one")));
     }
 }

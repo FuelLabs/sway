@@ -1443,6 +1443,40 @@ fn fetch_pkg_graph(
     )
 }
 
+/// The git pin for a `path` dependency of a package that comes from a git source.
+///
+/// A package in a repository can use `path` for the other packages of the repository. Such a
+/// dependency comes from the same repository and the same commit as its parent, so it gets the
+/// git pin of the parent. A project that depends on some of these packages by `git`, with the same
+/// reference, then gets one node for each package.
+///
+/// Returns `None`, and the dependency stays a `path` dependency, if:
+///
+/// - the parent does not come from a git source,
+/// - the path goes out of the repository checkout, or
+/// - a search by name in the repository does not give exactly this package, which is how a `git`
+///   dependency finds its package.
+fn git_pin_of_path_dep(
+    parent: &Pinned,
+    dep_name: &str,
+    dep_source: &Source,
+) -> Option<source::git::Pinned> {
+    let (source::Pinned::Git(parent_git), Source::Path(dep_dir)) = (&parent.source, dep_source)
+    else {
+        return None;
+    };
+    let repo_root = source::git::commit_path(
+        &parent.name,
+        &parent_git.source.repo,
+        &parent_git.commit_hash,
+    )
+    .canonicalize()
+    .ok()?;
+    (dep_dir.starts_with(&repo_root)
+        && crate::manifest::is_only_match_within(&repo_root, dep_name, dep_dir))
+    .then(|| parent_git.clone())
+}
+
 /// Visit the unvisited dependencies of the given node and fetch missing nodes as necessary.
 ///
 /// Assumes the `node`'s manifest already exists within the `manifest_map`.
@@ -1484,6 +1518,11 @@ fn fetch_deps(
         let source =
             Source::from_manifest_dep_patched(parent_manifest, name, &dep, member_manifests)
                 .context(format!("Failed to source dependency: {dep_name}"))?;
+        let git_pin = git_pin_of_path_dep(&graph[node], name, &source);
+        let source = match &git_pin {
+            Some(pinned) => Source::Git(pinned.source.clone()),
+            None => source,
+        };
 
         // If we haven't yet fetched this dependency, fetch it, pin it and add it to the graph.
         let dep_pkg = Pkg {
@@ -1501,7 +1540,13 @@ fn fetch_deps(
                     offline,
                     ipfs_node,
                 };
-                let source = pkg.source.pin(ctx, manifest_map)?;
+                let source = match git_pin {
+                    Some(pinned) => {
+                        let sibling = &graph[node].name;
+                        Source::pin_git_with_sibling(pinned, sibling, ctx, manifest_map)?
+                    }
+                    None => pkg.source.pin(ctx, manifest_map)?,
+                };
                 let name = pkg.name.clone();
                 let dep_pinned = Pinned { name, source };
                 let dep_node = graph.add_node(dep_pinned);
@@ -2829,6 +2874,201 @@ mod test {
             &IPFSNode::default(),
         )
         .unwrap()
+    }
+
+    /// A package in a local git repo, for the tests of `path` dependencies in a git repo.
+    struct RepoPkg {
+        dir: &'static str,
+        name: &'static str,
+        deps: &'static str,
+    }
+
+    fn write_pkg(dir: &Path, name: &str, deps: &str, entry: &str, source: &str) {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let manifest = format!(
+            "[project]\nauthors = [\"forc\"]\nentry = \"{entry}\"\nlicense = \"Apache-2.0\"\n\
+             name = \"{name}\"\nimplicit-std = false\n\n[dependencies]\n{deps}\n"
+        );
+        fs::write(dir.join("Forc.toml"), manifest).unwrap();
+        fs::write(dir.join("src").join(entry), source).unwrap();
+    }
+
+    /// A local git repo with the given library packages in one commit, and the tag `v1` on it.
+    ///
+    /// Returns the directory guard, the URL of the repo and the hash of the commit.
+    fn local_repo(pkgs: &[RepoPkg]) -> (tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        for pkg in pkgs {
+            write_pkg(
+                &dir.path().join(pkg.dir),
+                pkg.name,
+                pkg.deps,
+                "lib.sw",
+                "library;\n",
+            );
+        }
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let signature = git2::Signature::now("forc", "forc@example.com").unwrap();
+        let commit = repo
+            .commit(Some("HEAD"), &signature, &signature, "first", &tree, &[])
+            .unwrap();
+        let object = repo.find_object(commit, None).unwrap();
+        repo.tag_lightweight("v1", &object, false).unwrap();
+        let url = format!("file://{}", dir.path().display());
+        (dir, url, commit.to_string())
+    }
+
+    /// The build plan of a project with the given `[dependencies]` entries.
+    fn plan_with_deps(deps: &str) -> (tempfile::TempDir, BuildPlan) {
+        let dir = tempfile::tempdir().unwrap();
+        write_pkg(
+            dir.path(),
+            "app",
+            deps,
+            "main.sw",
+            "script;\nfn main() {}\n",
+        );
+        let manifest_file = ManifestFile::from_dir(dir.path()).unwrap();
+        let member_manifests = manifest_file.member_manifests().unwrap();
+        let plan =
+            BuildPlan::from_manifests(&member_manifests, false, &IPFSNode::default()).unwrap();
+        (dir, plan)
+    }
+
+    /// The pinned sources of the nodes with the given package name.
+    fn sources_of<'a>(plan: &'a BuildPlan, name: &str) -> Vec<&'a source::Pinned> {
+        let graph = plan.graph();
+        graph
+            .node_indices()
+            .filter(|&node| graph[node].name == name)
+            .map(|node| &graph[node].source)
+            .collect()
+    }
+
+    /// Remove the checkouts that a test made for the given package names.
+    fn remove_checkouts(names: &[&str], url: &str, commit: &str) {
+        let repo = source::git::Url::from_str(url).unwrap();
+        for name in names {
+            let checkout = source::git::commit_path(name, &repo, commit);
+            let _ = fs::remove_dir_all(checkout.parent().unwrap());
+        }
+    }
+
+    /// These tests write to the user `.forc` directory, so `HOME` must not change under them.
+    fn lock_home_dir() -> std::sync::MutexGuard<'static, ()> {
+        crate::source::HOME_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn path_dep_in_git_repo_shares_the_node_of_a_git_dep() {
+        let _home_lock = lock_home_dir();
+        let (inner, outer) = ("forc_pkg_test_shared_inner", "forc_pkg_test_shared_outer");
+        let (_repo_dir, url, commit) = local_repo(&[
+            RepoPkg {
+                dir: "inner",
+                name: inner,
+                deps: "",
+            },
+            RepoPkg {
+                dir: "outer",
+                name: outer,
+                deps: "forc_pkg_test_shared_inner = { path = \"../inner\" }",
+            },
+        ]);
+        let deps = format!(
+            "{inner} = {{ git = \"{url}\", tag = \"v1\" }}\n{outer} = {{ git = \"{url}\", tag = \"v1\" }}"
+        );
+        let (_app_dir, plan) = plan_with_deps(&deps);
+
+        // The direct `git` dependency and the `path` dependency of `outer` are one node.
+        let inner_sources = sources_of(&plan, inner);
+        assert_eq!(inner_sources.len(), 1, "{inner_sources:?}");
+        let outer_sources = sources_of(&plan, outer);
+        assert_eq!(inner_sources, outer_sources);
+        let source::Pinned::Git(pinned) = inner_sources[0] else {
+            panic!("expected a git source, found {:?}", inner_sources[0]);
+        };
+        assert_eq!(pinned.commit_hash, commit);
+
+        remove_checkouts(&[inner, outer], &url, &commit);
+    }
+
+    #[test]
+    fn path_dep_in_git_repo_gets_the_git_pin_of_its_parent() {
+        let _home_lock = lock_home_dir();
+        let (inner, outer) = ("forc_pkg_test_pin_inner", "forc_pkg_test_pin_outer");
+        let (_repo_dir, url, commit) = local_repo(&[
+            RepoPkg {
+                dir: "inner",
+                name: inner,
+                deps: "",
+            },
+            RepoPkg {
+                dir: "outer",
+                name: outer,
+                deps: "forc_pkg_test_pin_inner = { path = \"../inner\" }",
+            },
+        ]);
+        let deps = format!("{outer} = {{ git = \"{url}\", tag = \"v1\" }}");
+        let (_app_dir, plan) = plan_with_deps(&deps);
+
+        assert_eq!(sources_of(&plan, inner), sources_of(&plan, outer));
+        // The checkout of `inner` is a copy of the checkout of `outer`.
+        let repo = source::git::Url::from_str(&url).unwrap();
+        let checkout = source::git::commit_path(inner, &repo, &commit);
+        assert!(checkout.join("inner").join("Forc.toml").exists());
+        assert!(checkout.join(".forc_index").exists());
+
+        remove_checkouts(&[inner, outer], &url, &commit);
+    }
+
+    #[test]
+    fn path_dep_with_an_ambiguous_name_stays_a_path_dep() {
+        let _home_lock = lock_home_dir();
+        let (inner, outer) = ("forc_pkg_test_dup_inner", "forc_pkg_test_dup_outer");
+        let (_repo_dir, url, commit) = local_repo(&[
+            RepoPkg {
+                dir: "inner",
+                name: inner,
+                deps: "",
+            },
+            // A second package with the name of `inner`. A search by name cannot tell them apart.
+            RepoPkg {
+                dir: "fixtures/inner",
+                name: inner,
+                deps: "",
+            },
+            RepoPkg {
+                dir: "outer",
+                name: outer,
+                deps: "forc_pkg_test_dup_inner = { path = \"../inner\" }",
+            },
+        ]);
+        let deps = format!("{outer} = {{ git = \"{url}\", tag = \"v1\" }}");
+        let (_app_dir, plan) = plan_with_deps(&deps);
+
+        let inner_sources = sources_of(&plan, inner);
+        assert_eq!(inner_sources.len(), 1, "{inner_sources:?}");
+        assert!(matches!(inner_sources[0], source::Pinned::Path(_)));
+        // The node is the package that the path points to.
+        let graph = plan.graph();
+        let node = graph
+            .node_indices()
+            .find(|&node| graph[node].name == inner)
+            .unwrap();
+        let manifest = &plan.manifest_map()[&graph[node].id()];
+        assert!(manifest.dir().ends_with("inner"));
+        assert!(!manifest.dir().ends_with("fixtures/inner"));
+
+        remove_checkouts(&[outer], &url, &commit);
     }
 
     #[test]
