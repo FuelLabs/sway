@@ -415,9 +415,25 @@ fn git_ref_to_refspecs(reference: &Reference) -> (Vec<String>, bool) {
     (refspecs, tags)
 }
 
+/// Whether the tip commit of the given reference is all that a fetch of it needs.
+///
+/// A tag, a branch and the default branch each name a single tip. A bare revision does not name a
+/// ref that we can ask the remote for, so it needs the full history.
+fn is_single_tip(reference: &Reference) -> bool {
+    !matches!(reference, Reference::Rev(_))
+}
+
 /// Initializes a temporary git repo for the package and fetches only the reference associated with
 /// the given source.
-fn with_tmp_git_repo<F, O>(fetch_id: u64, name: &str, source: &Source, f: F) -> Result<O>
+///
+/// When `shallow` is `true`, only the tip commit of the reference is fetched, without its history.
+fn with_tmp_git_repo<F, O>(
+    fetch_id: u64,
+    name: &str,
+    source: &Source,
+    shallow: bool,
+    f: F,
+) -> Result<O>
 where
     F: FnOnce(git2::Repository) -> Result<O>,
 {
@@ -458,6 +474,9 @@ where
     if tags {
         fetch_opts.download_tags(git2::AutotagOption::All);
     }
+    if shallow {
+        fetch_opts.depth(1);
+    }
     let repo_url_string = source.repo.to_string();
     repo.remote_anonymous(&repo_url_string)?
         .fetch(&refspecs, Some(&mut fetch_opts), None)
@@ -478,7 +497,8 @@ where
 /// This clones the repository to a temporary directory in order to determine the commit at the
 /// HEAD of the given git reference.
 pub fn pin(fetch_id: u64, name: &str, source: Source) -> Result<Pinned> {
-    let commit_hash = with_tmp_git_repo(fetch_id, name, &source, |repo| {
+    let shallow = is_single_tip(&source.reference);
+    let commit_hash = with_tmp_git_repo(fetch_id, name, &source, shallow, |repo| {
         // Resolve the reference to the commit ID.
         let commit_id = source
             .reference
@@ -516,22 +536,43 @@ pub fn commit_path(name: &str, repo: &Url, commit_hash: &str) -> PathBuf {
 /// to the git repository checkout path.
 pub fn fetch(fetch_id: u64, name: &str, pinned: &Pinned) -> Result<PathBuf> {
     let path = commit_path(name, &pinned.source.repo, &pinned.commit_hash);
+    // The pinned commit is usually the tip of the reference, so fetch only the tip first. If the
+    // reference has moved since it was pinned, the tip does not hold the pinned commit and we
+    // fetch the full history instead.
+    if is_single_tip(&pinned.source.reference)
+        && checkout_pinned(fetch_id, name, pinned, &path, true).is_ok()
+    {
+        return Ok(path);
+    }
+    checkout_pinned(fetch_id, name, pinned, &path, false)?;
+    Ok(path)
+}
+
+/// Fetch the pinned source into a temporary repo and checkout the pinned commit to `path`.
+fn checkout_pinned(
+    fetch_id: u64,
+    name: &str,
+    pinned: &Pinned,
+    path: &Path,
+    shallow: bool,
+) -> Result<()> {
     // Checkout the pinned hash to the path.
-    with_tmp_git_repo(fetch_id, name, &pinned.source, |repo| {
+    with_tmp_git_repo(fetch_id, name, &pinned.source, shallow, |repo| {
         // Change HEAD to point to the pinned commit.
         let id = git2::Oid::from_str(&pinned.commit_hash)?;
+        repo.find_commit(id)?;
         repo.set_head_detached(id)?;
 
         // If the directory exists, remove it. Note that we already check for an existing,
         // cached checkout directory for re-use prior to reaching the `fetch` function.
         if path.exists() {
-            let _ = fs::remove_dir_all(&path);
+            let _ = fs::remove_dir_all(path);
         }
-        fs::create_dir_all(&path)?;
+        fs::create_dir_all(path)?;
 
         // Checkout HEAD to the target directory.
         let mut checkout = git2::build::CheckoutBuilder::new();
-        checkout.force().target_dir(&path);
+        checkout.force().target_dir(path);
         repo.checkout_head(Some(&mut checkout))?;
 
         // Fetch HEAD time and create an index
@@ -552,8 +593,7 @@ pub fn fetch(fetch_id: u64, name: &str, pinned: &Pinned) -> Result<PathBuf> {
             serde_json::to_string(&source_index)?,
         )?;
         Ok(())
-    })?;
-    Ok(path)
+    })
 }
 
 /// Search local checkout dir for git sources, for non-branch git references tries to find the
