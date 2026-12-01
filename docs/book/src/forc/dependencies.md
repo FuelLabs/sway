@@ -78,7 +78,7 @@ A Git dependency takes the URL of the repository and, optionally, one reference:
 custom_lib = { git = "https://github.com/FuelLabs/custom_lib", tag = "v1.0.0" }
 ```
 
-Forc finds the package by its name in the repository, so the package can be in a subfolder. A `tag` or a `rev` gives the same source for each build. The standard library is a Git dependency of this kind: for a package that does not declare `std`, Forc adds a dependency on the Sway repository at the tag of the `forc` version.
+Forc finds the package by its name in the repository, so the package does not need to be at the root of the repository. A `tag` or a `rev` gives the same source for each build. The standard library is a Git dependency of this kind: for a package that does not declare `std`, Forc adds a dependency on the Sway repository at the tag of the `forc` version.
 
 #### IPFS Source
 
