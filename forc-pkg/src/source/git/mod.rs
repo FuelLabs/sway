@@ -497,18 +497,36 @@ where
 /// This clones the repository to a temporary directory in order to determine the commit at the
 /// HEAD of the given git reference.
 pub fn pin(fetch_id: u64, name: &str, source: Source) -> Result<Pinned> {
-    let shallow = is_single_tip(&source.reference);
-    let commit_hash = with_tmp_git_repo(fetch_id, name, &source, shallow, |repo| {
+    // The tip of the reference is all we need to resolve it. Not every remote can serve a shallow
+    // fetch, so if the shallow fetch fails we fetch the full history instead.
+    let commit_hash = if is_single_tip(&source.reference) {
+        match resolve_commit_hash(fetch_id, name, &source, true) {
+            Ok(commit_hash) => commit_hash,
+            Err(_) => resolve_commit_hash(fetch_id, name, &source, false)?,
+        }
+    } else {
+        resolve_commit_hash(fetch_id, name, &source, false)?
+    };
+    Ok(Pinned {
+        source,
+        commit_hash,
+    })
+}
+
+/// Fetch the source into a temporary repo and resolve its reference to a commit hash.
+fn resolve_commit_hash(
+    fetch_id: u64,
+    name: &str,
+    source: &Source,
+    shallow: bool,
+) -> Result<String> {
+    with_tmp_git_repo(fetch_id, name, source, shallow, |repo| {
         // Resolve the reference to the commit ID.
         let commit_id = source
             .reference
             .resolve(&repo)
             .with_context(|| format!("Failed to resolve manifest reference: {source}"))?;
         Ok(format!("{commit_id}"))
-    })?;
-    Ok(Pinned {
-        source,
-        commit_hash,
     })
 }
 
@@ -772,5 +790,107 @@ fn test_source_git_pinned_parsing() {
         assert_eq!(&parsed, expected);
         let serialized = expected.to_string();
         assert_eq!(&serialized, string);
+    }
+}
+
+#[cfg(test)]
+mod local_repo_tests {
+    use super::*;
+
+    const FILE_NAME: &str = "file.txt";
+
+    /// A local repo with two commits on `master` and the tag `v1` on the newest commit.
+    ///
+    /// Returns the directory guard, the URL of the repo and the hashes of the two commits, oldest
+    /// first.
+    fn local_repo() -> (tempfile::TempDir, Url, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        repo.set_head("refs/heads/master").unwrap();
+        let signature = git2::Signature::now("forc", "forc@example.com").unwrap();
+
+        let commit = |content: &str, parents: &[&git2::Commit]| {
+            fs::write(dir.path().join(FILE_NAME), content).unwrap();
+            let mut index = repo.index().unwrap();
+            index.add_path(Path::new(FILE_NAME)).unwrap();
+            index.write().unwrap();
+            let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+            repo.commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                content,
+                &tree,
+                parents,
+            )
+            .unwrap()
+        };
+        let first = commit("first", &[]);
+        let first_commit = repo.find_commit(first).unwrap();
+        let second = commit("second", &[&first_commit]);
+        let second_object = repo.find_object(second, None).unwrap();
+        repo.tag_lightweight("v1", &second_object, false).unwrap();
+
+        let url = Url::from_str(&format!("file://{}", dir.path().display())).unwrap();
+        (dir, url, first.to_string(), second.to_string())
+    }
+
+    /// Remove the checkouts that a test made for the given package name.
+    fn remove_checkouts(name: &str, repo: &Url) {
+        let _ = fs::remove_dir_all(git_checkouts_directory().join(git_repo_dir_name(name, repo)));
+    }
+
+    #[test]
+    fn pin_and_fetch_the_tip_of_a_tag() {
+        let name = "forc-pkg-test-git-tag-tip";
+        let (_dir, repo, _first, second) = local_repo();
+        let source = Source {
+            repo: repo.clone(),
+            reference: Reference::Tag("v1".to_string()),
+        };
+
+        let pinned = pin(1, name, source).unwrap();
+        assert_eq!(pinned.commit_hash, second);
+
+        let path = fetch(1, name, &pinned).unwrap();
+        assert_eq!(fs::read_to_string(path.join(FILE_NAME)).unwrap(), "second");
+        assert!(path.join(".forc_index").exists());
+
+        remove_checkouts(name, &repo);
+    }
+
+    #[test]
+    fn pin_the_tip_of_a_branch_and_of_the_default_branch() {
+        let name = "forc-pkg-test-git-branch-tip";
+        let (_dir, repo, _first, second) = local_repo();
+
+        for reference in [
+            Reference::Branch("master".to_string()),
+            Reference::DefaultBranch,
+        ] {
+            let source = Source {
+                repo: repo.clone(),
+                reference,
+            };
+            assert_eq!(pin(2, name, source).unwrap().commit_hash, second);
+        }
+    }
+
+    #[test]
+    fn fetch_a_pinned_commit_that_is_not_the_tip() {
+        let name = "forc-pkg-test-git-not-tip";
+        let (_dir, repo, first, _second) = local_repo();
+        let pinned = Pinned {
+            source: Source {
+                repo: repo.clone(),
+                reference: Reference::Branch("master".to_string()),
+            },
+            commit_hash: first,
+        };
+
+        let path = fetch(3, name, &pinned).unwrap();
+        assert_eq!(fs::read_to_string(path.join(FILE_NAME)).unwrap(), "first");
+
+        remove_checkouts(name, &repo);
     }
 }
