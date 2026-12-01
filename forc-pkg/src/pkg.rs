@@ -643,7 +643,7 @@ impl BuildPlan {
         fetch_graph(manifests, offline, ipfs_node, &mut graph, &mut manifest_map)?;
         // Validate the graph, since we constructed the graph from scratch the paths will not be a
         // problem but the version check is still needed
-        validate_graph(&graph, manifests, offline, ipfs_node)?;
+        validate_graph(&graph, manifests, false, offline, ipfs_node)?;
         let compilation_order = compilation_order(&graph)?;
         Ok(Self {
             graph,
@@ -701,7 +701,7 @@ impl BuildPlan {
         // might have edited the `Forc.lock` file when they shouldn't have, a path dependency no
         // longer exists at its specified location, etc. We must first remove all invalid nodes
         // before we can determine what we need to fetch.
-        let invalid_deps = validate_graph(&graph, manifests, offline, ipfs_node)?;
+        let invalid_deps = validate_graph(&graph, manifests, locked, offline, ipfs_node)?;
         let members: HashSet<String> = manifests.keys().cloned().collect();
         remove_deps(&mut graph, &members, &invalid_deps);
 
@@ -977,16 +977,24 @@ fn member_nodes(g: &Graph) -> impl Iterator<Item = NodeIx> + '_ {
 /// hold.
 struct ValidateCtx<'a> {
     fetch_id: u64,
+    /// Whether the lock file must stay as it is (`--locked`).
+    locked: bool,
     offline: bool,
     ipfs_node: &'a IPFSNode,
+    /// A message for each pin of the graph that is not available, collected when `locked` is set.
+    unavailable_pins: std::cell::RefCell<Vec<String>>,
 }
 
 /// Validates the state of the pinned package graph against the given ManifestFile.
 ///
 /// Returns the set of invalid dependency edges.
+///
+/// With `locked`, a pin of the graph that is not available is an error: the graph comes from a
+/// lock file that must stay as it is, so the dependency cannot be resolved again.
 fn validate_graph(
     graph: &Graph,
     manifests: &MemberManifestFiles,
+    locked: bool,
     offline: bool,
     ipfs_node: &IPFSNode,
 ) -> Result<BTreeSet<EdgeIx>> {
@@ -1006,8 +1014,10 @@ fn validate_graph(
 
     let ctx = ValidateCtx {
         fetch_id: source::fetch_id(first_manifest.dir(), std::time::Instant::now()),
+        locked,
         offline,
         ipfs_node,
+        unavailable_pins: Default::default(),
     };
     // Each member is validated here, so it needs no second pass as the dependency of a member.
     let mut visited: HashSet<NodeIx> = member_nodes.iter().map(|(node, _)| *node).collect();
@@ -1021,6 +1031,11 @@ fn validate_graph(
             &ctx,
             &mut visited,
         ));
+    }
+    if let Some(unavailable_pin) = ctx.unavailable_pins.borrow().first() {
+        bail!(
+            "{unavailable_pin} The dependency is not resolved again, because --locked was passed."
+        );
     }
     Ok(edges)
 }
@@ -1104,11 +1119,15 @@ fn validate_dep(
         .source
         .fetch_if_missing(pin_ctx, &parent.name, &parent.source)
     {
-        if !ctx.offline {
+        let unavailable_pin = format!(
+            "The lock file pins `{}` to {}, which is not available: {e}.",
+            dep.name, dep.source
+        );
+        if ctx.locked {
+            ctx.unavailable_pins.borrow_mut().push(unavailable_pin);
+        } else if !ctx.offline {
             println_warning(&format!(
-                "The lock file pins `{}` to {}, which is not available: {e}. \
-                 The dependency is resolved again.",
-                dep.name, dep.source
+                "{unavailable_pin} The dependency is resolved again."
             ));
         }
         return Err(e);
@@ -3370,7 +3389,30 @@ mod test {
         let lock_path = app_dir.path().join("Forc.lock");
         let lock = fs::read_to_string(&lock_path).unwrap();
         let missing = "0123456789abcdef0123456789abcdef01234567";
-        fs::write(&lock_path, lock.replace(&first, missing)).unwrap();
+        let lock_with_missing_commit = lock.replace(&first, missing);
+        fs::write(&lock_path, &lock_with_missing_commit).unwrap();
+
+        // With `--locked`, the plan stops. It does not resolve the dependency again, and the lock
+        // file stays as it is.
+        let manifest_file = ManifestFile::from_dir(app_dir.path()).unwrap();
+        let member_manifests = manifest_file.member_manifests().unwrap();
+        let error = BuildPlan::from_lock_and_manifests(
+            &lock_path,
+            &member_manifests,
+            true,
+            false,
+            &IPFSNode::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(missing), "{error}");
+        assert!(error.contains("--locked"), "{error}");
+        assert_eq!(
+            fs::read_to_string(&lock_path).unwrap(),
+            lock_with_missing_commit
+        );
+
+        // Without `--locked`, the dependency is resolved again and the lock file is updated.
         assert_eq!(commit_of(&plan_with_lock(app_dir.path()), name), first);
         assert_eq!(fs::read_to_string(&lock_path).unwrap(), lock);
 
