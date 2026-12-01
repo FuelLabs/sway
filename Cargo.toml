@@ -54,7 +54,6 @@ forc-doc = { path = "forc-plugins/forc-doc/", version = "0.72.1" }
 forc-fmt = { path = "forc-plugins/forc-fmt/", version = "0.72.1" }
 forc-lsp = { path = "forc-plugins/forc-lsp/", version = "0.72.1" }
 forc-migrate = { path = "forc-plugins/forc-migrate/", version = "0.72.1" }
-forc-publish = { path = "forc-plugins/forc-publish/", version = "0.72.1" }
 forc-tx = { path = "forc-plugins/forc-tx/", version = "0.72.1" }
 
 # Sway
@@ -146,7 +145,6 @@ filecheck = "0.5"
 flate2 = "1.0"
 fs_extra = "1.2"
 futures = { version = "0.3", default-features = false }
-futures-util = "0.3"
 gag = "1.0"
 gimli = "0.31"
 git2 = "0.19"
@@ -205,7 +203,6 @@ serde_ignored = "0.1"
 serde_json = "1.0"
 serde_with = "3.3"
 serde_yaml = "0.9"
-serial_test = "3.0"
 sha2 = "0.10"
 sha3 = "0.10"
 similar = "2.0"
@@ -236,7 +233,6 @@ unicode-bidi = "0.3"
 unicode-xid = "0.2"
 url = "2.2"
 urlencoding = "2.1"
-uuid = "1.13"
 vec1 = "1.8"
 vte = "0.13"
 walkdir = "2.3"
