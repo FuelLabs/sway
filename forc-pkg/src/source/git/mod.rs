@@ -612,24 +612,40 @@ pub fn fetch(fetch_id: u64, name: &str, pinned: &Pinned) -> Result<PathBuf> {
     // reference has moved since it was pinned, the tip does not hold the pinned commit and we
     // fetch the full history instead.
     if is_single_tip(&pinned.source.reference)
-        && checkout_pinned(fetch_id, name, pinned, &path, true).is_ok()
+        && checkout_pinned(fetch_id, name, pinned, &pinned.source, &path, true).is_ok()
     {
         return Ok(path);
     }
-    checkout_pinned(fetch_id, name, pinned, &path, false)?;
-    Ok(path)
+    match checkout_pinned(fetch_id, name, pinned, &pinned.source, &path, false) {
+        Ok(()) => Ok(path),
+        Err(e) if !is_single_tip(&pinned.source.reference) => Err(e),
+        Err(_) => {
+            // The reference has moved to a history that does not hold the pinned commit. A lock
+            // file can still pin that commit, so look for it in all branches and tags.
+            let all_refs = Source {
+                repo: pinned.source.repo.clone(),
+                reference: Reference::Rev(pinned.commit_hash.clone()),
+            };
+            checkout_pinned(fetch_id, name, pinned, &all_refs, &path, false)?;
+            Ok(path)
+        }
+    }
 }
 
-/// Fetch the pinned source into a temporary repo and checkout the pinned commit to `path`.
+/// Fetch `fetch_source` into a temporary repo and checkout the pinned commit to `path`.
+///
+/// `fetch_source` is the source of `pinned`, or a source of the same repository with a reference
+/// that makes more commits available.
 fn checkout_pinned(
     fetch_id: u64,
     name: &str,
     pinned: &Pinned,
+    fetch_source: &Source,
     path: &Path,
     shallow: bool,
 ) -> Result<()> {
     // Checkout the pinned hash to the path.
-    with_tmp_git_repo(fetch_id, name, &pinned.source, shallow, |repo| {
+    with_tmp_git_repo(fetch_id, name, fetch_source, shallow, |repo| {
         // Change HEAD to point to the pinned commit.
         let id = git2::Oid::from_str(&pinned.commit_hash)?;
         repo.find_commit(id)?;

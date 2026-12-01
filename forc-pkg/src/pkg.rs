@@ -643,7 +643,7 @@ impl BuildPlan {
         fetch_graph(manifests, offline, ipfs_node, &mut graph, &mut manifest_map)?;
         // Validate the graph, since we constructed the graph from scratch the paths will not be a
         // problem but the version check is still needed
-        validate_graph(&graph, manifests)?;
+        validate_graph(&graph, manifests, offline, ipfs_node)?;
         let compilation_order = compilation_order(&graph)?;
         Ok(Self {
             graph,
@@ -701,7 +701,7 @@ impl BuildPlan {
         // might have edited the `Forc.lock` file when they shouldn't have, a path dependency no
         // longer exists at its specified location, etc. We must first remove all invalid nodes
         // before we can determine what we need to fetch.
-        let invalid_deps = validate_graph(&graph, manifests)?;
+        let invalid_deps = validate_graph(&graph, manifests, offline, ipfs_node)?;
         let members: HashSet<String> = manifests.keys().cloned().collect();
         remove_deps(&mut graph, &members, &invalid_deps);
 
@@ -973,10 +973,23 @@ fn member_nodes(g: &Graph) -> impl Iterator<Item = NodeIx> + '_ {
         .filter(|&n| g[n].source == source::Pinned::MEMBER)
 }
 
+/// What the validation of a graph needs to fetch a pinned package that the local cache does not
+/// hold.
+struct ValidateCtx<'a> {
+    fetch_id: u64,
+    offline: bool,
+    ipfs_node: &'a IPFSNode,
+}
+
 /// Validates the state of the pinned package graph against the given ManifestFile.
 ///
 /// Returns the set of invalid dependency edges.
-fn validate_graph(graph: &Graph, manifests: &MemberManifestFiles) -> Result<BTreeSet<EdgeIx>> {
+fn validate_graph(
+    graph: &Graph,
+    manifests: &MemberManifestFiles,
+    offline: bool,
+    ipfs_node: &IPFSNode,
+) -> Result<BTreeSet<EdgeIx>> {
     let mut member_pkgs: HashMap<&String, &PackageManifestFile> = manifests.iter().collect();
     let member_nodes: Vec<_> = member_nodes(graph)
         .filter_map(|n| {
@@ -987,39 +1000,62 @@ fn validate_graph(graph: &Graph, manifests: &MemberManifestFiles) -> Result<BTre
         .collect();
 
     // If no member nodes, the graph is either empty or corrupted. Remove all edges.
-    if member_nodes.is_empty() {
+    let Some((_, first_manifest)) = member_nodes.first() else {
         return Ok(graph.edge_indices().collect());
+    };
+
+    let ctx = ValidateCtx {
+        fetch_id: source::fetch_id(first_manifest.dir(), std::time::Instant::now()),
+        offline,
+        ipfs_node,
+    };
+    // Each member is validated here, so it needs no second pass as the dependency of a member.
+    let mut visited: HashSet<NodeIx> = member_nodes.iter().map(|(node, _)| *node).collect();
+    let mut edges = BTreeSet::default();
+    for (node, node_manifest) in member_nodes {
+        edges.extend(validate_deps(
+            graph,
+            node,
+            node_manifest,
+            manifests,
+            &ctx,
+            &mut visited,
+        ));
     }
-
-    let mut visited = HashSet::new();
-    let edges = member_nodes
-        .into_iter()
-        .flat_map(move |(n, _)| validate_deps(graph, n, manifests, &mut visited))
-        .collect();
-
     Ok(edges)
 }
 
-/// Recursively validate all dependencies of the given `node`.
+/// Recursively validate all dependencies of the given `node`, which has the manifest
+/// `node_manifest`.
 ///
 /// Returns the set of invalid dependency edges.
 fn validate_deps(
     graph: &Graph,
     node: NodeIx,
+    node_manifest: &PackageManifestFile,
     manifests: &MemberManifestFiles,
+    ctx: &ValidateCtx,
     visited: &mut HashSet<NodeIx>,
 ) -> BTreeSet<EdgeIx> {
     let mut remove = BTreeSet::default();
     for edge in graph.edges_directed(node, Direction::Outgoing) {
-        let dep_name = edge.weight();
+        let dep_edge = edge.weight();
         let dep_node = edge.target();
-        match validate_dep(graph, manifests, dep_name, dep_node) {
+        match validate_dep(
+            graph,
+            manifests,
+            node,
+            node_manifest,
+            dep_edge,
+            dep_node,
+            ctx,
+        ) {
             Err(_) => {
                 remove.insert(edge.id());
             }
-            Ok(_) => {
+            Ok(dep_manifest) => {
                 if visited.insert(dep_node) {
-                    let rm = validate_deps(graph, dep_node, manifests, visited);
+                    let rm = validate_deps(graph, dep_node, &dep_manifest, manifests, ctx, visited);
                     remove.extend(rm);
                 }
                 continue;
@@ -1029,21 +1065,57 @@ fn validate_deps(
     remove
 }
 
-/// Check the validity of a node's dependency within the graph.
+/// Check the validity of the dependency `dep_node` of `node` within the graph, where
+/// `node_manifest` is the manifest of `node`.
 ///
 /// Returns the `ManifestFile` in the case that the dependency is valid.
 fn validate_dep(
     graph: &Graph,
     manifests: &MemberManifestFiles,
+    node: NodeIx,
+    node_manifest: &PackageManifestFile,
     dep_edge: &Edge,
     dep_node: NodeIx,
+    ctx: &ValidateCtx,
 ) -> Result<PackageManifestFile> {
     let dep_name = &dep_edge.name;
-    let node_manifest = manifests
-        .get(dep_name)
-        .ok_or_else(|| anyhow!("Couldn't find manifest file for {}", dep_name))?;
+    let dep = &graph[dep_node];
+
+    // The dependency must have an entry in the parent manifest.
+    let dep_entry = match dep_edge.kind {
+        DepKind::Library => node_manifest.dep(dep_name),
+        DepKind::Contract { .. } => node_manifest
+            .contract_dep(dep_name)
+            .map(|contract_dep| &contract_dep.dependency),
+    }
+    .ok_or_else(|| anyhow!("no entry in parent manifest"))?;
+
+    // The graph can come from a lock file that the local cache does not cover. Fetch the pinned
+    // package, so that the pin of the lock file stays in use.
+    let pin_ctx = source::PinCtx {
+        fetch_id: ctx.fetch_id,
+        path_root: dep.id(),
+        name: &dep.name,
+        offline: ctx.offline,
+        ipfs_node: ctx.ipfs_node,
+    };
+    let parent = &graph[node];
+    if let Err(e) = dep
+        .source
+        .fetch_if_missing(pin_ctx, &parent.name, &parent.source)
+    {
+        if !ctx.offline {
+            println_warning(&format!(
+                "The lock file pins `{}` to {}, which is not available: {e}. \
+                 The dependency is resolved again.",
+                dep.name, dep.source
+            ));
+        }
+        return Err(e);
+    }
+
     // Check the validity of the dependency path, including its path root.
-    let dep_path = dep_path(graph, node_manifest, dep_node, manifests).map_err(|e| {
+    let dep_path = dep_path(graph, node_manifest, dep_edge, dep_node, manifests).map_err(|e| {
         anyhow!(
             "failed to construct path for dependency {:?}: {}",
             dep_name,
@@ -1055,17 +1127,25 @@ fn validate_dep(
     let dep_manifest = PackageManifestFile::from_dir(&dep_path)?;
 
     // Check that the dependency's source matches the entry in the parent manifest.
-    let dep_entry = node_manifest
-        .dep(dep_name)
-        .ok_or_else(|| anyhow!("no entry in parent manifest"))?;
+    let pkg_name = dep_entry.package().unwrap_or(dep_name);
     let dep_source =
-        Source::from_manifest_dep_patched(node_manifest, dep_name, dep_entry, manifests)?;
-    let dep_pkg = graph[dep_node].unpinned(&dep_path);
+        Source::from_manifest_dep_patched(node_manifest, pkg_name, dep_entry, manifests)?;
+    let dep_source = match git_pin_of_path_dep(parent, pkg_name, &dep_source) {
+        Some(pinned) => {
+            // A `path` dependency within a git checkout has the pin of its parent.
+            if dep.source != source::Pinned::Git(pinned.clone()) {
+                bail!("dependency node's pin does not match the pin of its parent");
+            }
+            Source::Git(pinned.source)
+        }
+        None => dep_source,
+    };
+    let dep_pkg = dep.unpinned(dep_manifest.dir());
     if dep_pkg.source != dep_source {
         bail!("dependency node's source does not match manifest entry");
     }
 
-    validate_dep_manifest(&graph[dep_node], &dep_manifest, dep_edge)?;
+    validate_dep_manifest(dep, &dep_manifest, dep_edge)?;
 
     Ok(dep_manifest)
 }
@@ -1103,11 +1183,14 @@ fn validate_dep_manifest(
 
 /// Returns the canonical, local path to the given dependency node if it exists, `None` otherwise.
 ///
+/// `dep_edge` is the edge to the dependency from the node that has the manifest `node_manifest`.
+///
 /// Also returns `Err` in the case that the dependency is a `Path` dependency and the path root is
 /// invalid.
 fn dep_path(
     graph: &Graph,
     node_manifest: &PackageManifestFile,
+    dep_edge: &Edge,
     dep_node: NodeIx,
     manifests: &MemberManifestFiles,
 ) -> Result<PathBuf> {
@@ -1118,9 +1201,16 @@ fn dep_path(
         source::DependencyPath::Root(path_root) => {
             validate_path_root(graph, dep_node, path_root)?;
 
-            // Check if the path is directly from the dependency.
-            if let Some(path) = node_manifest.dep_path(dep_name) {
-                if path.exists() {
+            // Check if the path is directly from the dependency. The manifest has the dependency
+            // under the name of the edge, which is not the package name if `package` is set.
+            let dep_details = match dep_edge.kind {
+                DepKind::Library => node_manifest.dep_detailed(&dep_edge.name),
+                DepKind::Contract { .. } => {
+                    node_manifest.contract_dependency_detailed(&dep_edge.name)
+                }
+            };
+            if let Some(rel_path) = dep_details.and_then(|details| details.path.as_ref()) {
+                if let Ok(path) = node_manifest.dir().join(rel_path).canonicalize() {
                     return Ok(path);
                 }
             }
@@ -1323,23 +1413,23 @@ fn pkg_graph_to_manifest_map(
     bfs.next(graph);
     while let Some(dep_node) = bfs.next(graph) {
         // Retrieve the parent node whose manifest is already stored.
-        let (parent_manifest, dep_name) = graph
+        let (parent_manifest, dep_edge) = graph
             .edges_directed(dep_node, Direction::Incoming)
             .find_map(|edge| {
                 let parent_node = edge.source();
-                let dep_name = &edge.weight().name;
                 let parent = &graph[parent_node];
                 let parent_manifest = manifest_map.get(&parent.id())?;
-                Some((parent_manifest, dep_name))
+                Some((parent_manifest, edge.weight()))
             })
             .ok_or_else(|| anyhow!("more than one root package detected in graph"))?;
-        let dep_path = dep_path(graph, parent_manifest, dep_node, manifests).map_err(|e| {
-            anyhow!(
-                "failed to construct path for dependency {:?}: {}",
-                dep_name,
-                e
-            )
-        })?;
+        let dep_path =
+            dep_path(graph, parent_manifest, dep_edge, dep_node, manifests).map_err(|e| {
+                anyhow!(
+                    "failed to construct path for dependency {:?}: {}",
+                    dep_edge.name,
+                    e
+                )
+            })?;
         let dep_manifest = PackageManifestFile::from_dir(&dep_path)?;
         let dep = &graph[dep_node];
         manifest_map.insert(dep.id(), dep_manifest);
@@ -1351,44 +1441,40 @@ fn pkg_graph_to_manifest_map(
 /// Given a `graph`, the node index of a path dependency within that `graph`, and the supposed
 /// `path_root` of the path dependency, ensure that the `path_root` is valid.
 ///
+/// A path dependency can have more than one parent, for example a library that two members of a
+/// workspace use. Each parent can lead to a different root, and each of these roots is valid.
+///
 /// See the `path_root` field of the [SourcePathPinned] type for further details.
 fn validate_path_root(graph: &Graph, path_dep: NodeIx, path_root: PinnedId) -> Result<()> {
-    let path_root_node = find_path_root(graph, path_dep)?;
-    if graph[path_root_node].id() != path_root {
-        bail!(
-            "invalid `path_root` for path dependency package {:?}",
-            &graph[path_dep].name
-        )
-    }
-    Ok(())
-}
-
-/// Given any node in the graph, find the node that is the path root for that node.
-fn find_path_root(graph: &Graph, mut node: NodeIx) -> Result<NodeIx> {
-    loop {
-        let pkg = &graph[node];
-        match pkg.source {
-            source::Pinned::Path(ref src) => {
-                let parent = graph
-                    .edges_directed(node, Direction::Incoming)
-                    .next()
-                    .map(|edge| edge.source())
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "Failed to find path root: `path` dependency \"{}\" has no parent",
-                            src
-                        )
-                    })?;
-                node = parent;
+    let mut visited = HashSet::new();
+    let mut stack = vec![path_dep];
+    while let Some(node) = stack.pop() {
+        if !visited.insert(node) {
+            continue;
+        }
+        match graph[node].source {
+            // The root is above this node: look at each parent.
+            source::Pinned::Path(_) => {
+                stack.extend(
+                    graph
+                        .edges_directed(node, Direction::Incoming)
+                        .map(|edge| edge.source()),
+                );
             }
             source::Pinned::Git(_)
             | source::Pinned::Ipfs(_)
             | source::Pinned::Member(_)
             | source::Pinned::Registry(_) => {
-                return Ok(node);
+                if graph[node].id() == path_root {
+                    return Ok(());
+                }
             }
         }
     }
+    bail!(
+        "invalid `path_root` for path dependency package {:?}",
+        &graph[path_dep].name
+    )
 }
 
 /// Given an empty or partially completed `graph`, complete the graph.
@@ -3146,6 +3232,151 @@ mod test {
         assert!(unused_std_registry_patch_warnings(&manifests).is_empty());
     }
 
+    /// Add a commit to the local git repo in `dir`. Returns the hash of the new commit.
+    fn commit_change(dir: &Path, content: &str) -> String {
+        let repo = git2::Repository::open(dir).unwrap();
+        fs::write(dir.join("CHANGE"), content).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("CHANGE")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let signature = git2::Signature::now("forc", "forc@example.com").unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            content,
+            &tree,
+            &[&parent],
+        )
+        .unwrap()
+        .to_string()
+    }
+
+    /// The build plan of the project in `dir`, with the lock file of the project taken into
+    /// account and updated, as in a build without `--locked`.
+    fn plan_with_lock(dir: &Path) -> BuildPlan {
+        let manifest_file = ManifestFile::from_dir(dir).unwrap();
+        let member_manifests = manifest_file.member_manifests().unwrap();
+        let lock_path = manifest_file.lock_path().unwrap();
+        BuildPlan::from_lock_and_manifests(
+            &lock_path,
+            &member_manifests,
+            false,
+            false,
+            &IPFSNode::default(),
+        )
+        .unwrap()
+    }
+
+    /// The commit of the single node with the given package name.
+    fn commit_of(plan: &BuildPlan, name: &str) -> String {
+        let sources = sources_of(plan, name);
+        assert_eq!(sources.len(), 1, "{sources:?}");
+        let source::Pinned::Git(pinned) = sources[0] else {
+            panic!("expected a git source, found {:?}", sources[0]);
+        };
+        pinned.commit_hash.clone()
+    }
+
+    fn write_app(dir: &Path, deps: &str) {
+        write_pkg(dir, "app", deps, "main.sw", "script;\nfn main() {}\n");
+    }
+
+    #[test]
+    fn plan_keeps_the_locked_commit_when_the_branch_moves() {
+        let _home_lock = lock_home_dir();
+        let name = "forc_pkg_test_lock_branch";
+        let (repo_dir, url, first) = local_repo(&[RepoPkg {
+            dir: "pkg",
+            name,
+            deps: "",
+        }]);
+        let app_dir = tempfile::tempdir().unwrap();
+        // A dependency on the default branch of the repo.
+        write_app(app_dir.path(), &format!("{name} = {{ git = \"{url}\" }}"));
+
+        // The first plan writes the lock file.
+        assert_eq!(commit_of(&plan_with_lock(app_dir.path()), name), first);
+        let lock = fs::read_to_string(app_dir.path().join("Forc.lock")).unwrap();
+
+        // The branch moves. The plan keeps the commit of the lock file.
+        let second = commit_change(repo_dir.path(), "second");
+        assert_eq!(commit_of(&plan_with_lock(app_dir.path()), name), first);
+
+        // The same holds with an empty cache: the locked commit is fetched, though it is not the
+        // tip of the branch.
+        remove_checkouts(&[name], &url, &first);
+        assert_eq!(commit_of(&plan_with_lock(app_dir.path()), name), first);
+        let repo = source::git::Url::from_str(&url).unwrap();
+        assert!(source::git::commit_path(name, &repo, &first).exists());
+        assert_eq!(
+            fs::read_to_string(app_dir.path().join("Forc.lock")).unwrap(),
+            lock
+        );
+
+        // Without the lock file, the dependency is resolved again.
+        fs::remove_file(app_dir.path().join("Forc.lock")).unwrap();
+        assert_eq!(commit_of(&plan_with_lock(app_dir.path()), name), second);
+
+        remove_checkouts(&[name], &url, &first);
+    }
+
+    #[test]
+    fn plan_resolves_again_when_the_manifest_reference_changes() {
+        let _home_lock = lock_home_dir();
+        let name = "forc_pkg_test_lock_reference";
+        let (repo_dir, url, first) = local_repo(&[RepoPkg {
+            dir: "pkg",
+            name,
+            deps: "",
+        }]);
+        let app_dir = tempfile::tempdir().unwrap();
+        write_app(
+            app_dir.path(),
+            &format!("{name} = {{ git = \"{url}\", tag = \"v1\" }}"),
+        );
+        assert_eq!(commit_of(&plan_with_lock(app_dir.path()), name), first);
+
+        // A new commit gets the tag `v2`, and the manifest changes to that tag.
+        let second = commit_change(repo_dir.path(), "second");
+        let repo = git2::Repository::open(repo_dir.path()).unwrap();
+        let object = repo.revparse_single("HEAD").unwrap();
+        repo.tag_lightweight("v2", &object, false).unwrap();
+        write_app(
+            app_dir.path(),
+            &format!("{name} = {{ git = \"{url}\", tag = \"v2\" }}"),
+        );
+        assert_eq!(commit_of(&plan_with_lock(app_dir.path()), name), second);
+
+        remove_checkouts(&[name], &url, &first);
+    }
+
+    #[test]
+    fn plan_resolves_again_when_the_locked_commit_is_not_available() {
+        let _home_lock = lock_home_dir();
+        let name = "forc_pkg_test_lock_missing";
+        let (_repo_dir, url, first) = local_repo(&[RepoPkg {
+            dir: "pkg",
+            name,
+            deps: "",
+        }]);
+        let app_dir = tempfile::tempdir().unwrap();
+        write_app(app_dir.path(), &format!("{name} = {{ git = \"{url}\" }}"));
+        assert_eq!(commit_of(&plan_with_lock(app_dir.path()), name), first);
+
+        // The lock file pins a commit that the repo does not have.
+        let lock_path = app_dir.path().join("Forc.lock");
+        let lock = fs::read_to_string(&lock_path).unwrap();
+        let missing = "0123456789abcdef0123456789abcdef01234567";
+        fs::write(&lock_path, lock.replace(&first, missing)).unwrap();
+        assert_eq!(commit_of(&plan_with_lock(app_dir.path()), name), first);
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), lock);
+
+        remove_checkouts(&[name], &url, &first);
+    }
+
     #[test]
     fn test_root_pkg_order() {
         let build_plan = setup_build_plan();
@@ -3157,20 +3388,34 @@ mod test {
         assert_eq!(order, vec!["test_lib", "test_contract", "test_script"])
     }
 
+    /// The lines of a graph in DOT format, with the lines of the edges in a sorted order.
+    ///
+    /// The order of the edges is not a property of the graph: it changes with the order in which
+    /// the lock file and the manifests give them.
+    fn with_sorted_edges(dot: &str) -> String {
+        let (mut edges, mut lines): (Vec<&str>, Vec<&str>) =
+            dot.lines().partition(|line| line.contains("->"));
+        edges.sort();
+        let end = lines.pop().unwrap();
+        lines.extend(edges);
+        lines.push(end);
+        lines.join("\n") + "\n"
+    }
+
     #[test]
     fn test_visualize_with_url_prefix() {
         let build_plan = setup_build_plan();
-        let result = build_plan.visualize(Some("some-prefix::".to_string()));
+        let result = with_sorted_edges(&build_plan.visualize(Some("some-prefix::".to_string())));
         let re = Regex::new(r#"digraph \{
     0 \[ label = "std" shape = box URL = "some-prefix::[[:ascii:]]+/sway-lib-std/Forc.toml"\]
     1 \[ label = "test_contract" shape = box URL = "some-prefix::/[[:ascii:]]+/test_contract/Forc.toml"\]
     2 \[ label = "test_lib" shape = box URL = "some-prefix::/[[:ascii:]]+/test_lib/Forc.toml"\]
     3 \[ label = "test_script" shape = box URL = "some-prefix::/[[:ascii:]]+/test_script/Forc.toml"\]
-    3 -> 2 \[ \]
+    1 -> 0 \[ \]
+    1 -> 2 \[ \]
     3 -> 0 \[ \]
     3 -> 1 \[ \]
-    1 -> 2 \[ \]
-    1 -> 0 \[ \]
+    3 -> 2 \[ \]
 \}
 "#).unwrap();
         dbg!(&result);
@@ -3180,17 +3425,17 @@ mod test {
     #[test]
     fn test_visualize_without_prefix() {
         let build_plan = setup_build_plan();
-        let result = build_plan.visualize(None);
+        let result = with_sorted_edges(&build_plan.visualize(None));
         let expected = r#"digraph {
     0 [ label = "std" shape = box ]
     1 [ label = "test_contract" shape = box ]
     2 [ label = "test_lib" shape = box ]
     3 [ label = "test_script" shape = box ]
-    3 -> 2 [ ]
+    1 -> 0 [ ]
+    1 -> 2 [ ]
     3 -> 0 [ ]
     3 -> 1 [ ]
-    1 -> 2 [ ]
-    1 -> 0 [ ]
+    3 -> 2 [ ]
 }
 "#;
         assert_eq!(expected, result);

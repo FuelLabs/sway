@@ -387,6 +387,38 @@ impl Source {
 impl Pinned {
     pub(crate) const MEMBER: Self = Self::Member(member::Pinned);
 
+    /// Fetch the pinned package of `ctx` into the local cache, if the cache does not hold it.
+    ///
+    /// A build plan from a lock file uses this to keep a pin that the cache does not hold. Only
+    /// a git source needs it: the other sources are resolved again, which gives the same package.
+    ///
+    /// `parent_name` and `parent` are the package that has the dependency. If it comes from the
+    /// same commit of the same repository, a copy of its checkout is used.
+    pub(crate) fn fetch_if_missing(
+        &self,
+        ctx: PinCtx,
+        parent_name: &str,
+        parent: &Pinned,
+    ) -> Result<()> {
+        let Self::Git(pinned) = self else {
+            return Ok(());
+        };
+        let repo_path = git::commit_path(ctx.name(), &pinned.source.repo, &pinned.commit_hash);
+        if repo_path.exists() {
+            return Ok(());
+        }
+        if parent == self {
+            let _ = git::checkout_from_sibling(ctx.name(), parent_name, pinned);
+            if repo_path.exists() {
+                return Ok(());
+            }
+        }
+        if ctx.offline() {
+            bail!("the commit is not in the local cache");
+        }
+        pinned.fetch(ctx, &repo_path).map(|_| ())
+    }
+
     /// Return how the pinned source for a dependency can be found on the local file system.
     pub(crate) fn dep_path(&self, name: &str) -> Result<DependencyPath> {
         match self {
