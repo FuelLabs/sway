@@ -905,7 +905,45 @@ fn validate_version(member_manifests: &MemberManifestFiles) -> Result<()> {
     for member_pkg_manifest in member_manifests.values() {
         validate_pkg_version(member_pkg_manifest)?;
     }
+    for warning in unused_std_registry_patch_warnings(member_manifests) {
+        println_warning(&warning);
+    }
     Ok(())
+}
+
+/// The warnings for each patch of `std` under the registry key that has no effect, because the
+/// `std` of the package does not come from the registry.
+///
+/// The implicit `std` came from the registry in earlier versions, so a project can still have
+/// such a patch. Forc does not apply it, and the package gets a `std` that the patch did not
+/// select.
+fn unused_std_registry_patch_warnings(member_manifests: &MemberManifestFiles) -> Vec<String> {
+    use source::reg::REGISTRY_PATCH_KEY;
+    use sway_types::constants::STD;
+    let mut warnings = vec![];
+    for manifest in member_manifests.values() {
+        let Ok(Some(patch)) = manifest.resolve_patch(REGISTRY_PATCH_KEY) else {
+            continue;
+        };
+        let Some(std_dep) = patch.get(STD).and_then(|_| manifest.dep(STD)) else {
+            continue;
+        };
+        let advice = match Source::from_manifest_dep(manifest.dir(), STD, std_dep, member_manifests)
+        {
+            Ok(Source::Registry(_)) | Err(_) => continue,
+            Ok(Source::Git(git)) => format!(" To patch it, use `[patch.'{}']`.", git.repo),
+            Ok(_) => String::new(),
+        };
+        let warning = format!(
+            "The patch of `{STD}` in `[patch.'{REGISTRY_PATCH_KEY}']` has no effect, because \
+             `{STD}` does not come from the registry.{advice}"
+        );
+        // A patch in a workspace manifest applies to each member. Give its warning one time.
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+    warnings
 }
 
 /// Check minimum forc version given in the package manifest file
@@ -3069,6 +3107,43 @@ mod test {
         assert!(!manifest.dir().ends_with("fixtures/inner"));
 
         remove_checkouts(&[outer], &url, &commit);
+    }
+
+    /// The member manifests of a project with the given `[dependencies]` entries and a patch
+    /// of `std` under the registry key.
+    fn manifests_with_std_registry_patch(deps: &str) -> (tempfile::TempDir, MemberManifestFiles) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        let manifest = format!(
+            "[project]\nauthors = [\"forc\"]\nentry = \"main.sw\"\nlicense = \"Apache-2.0\"\n\
+             name = \"app\"\n\n[dependencies]\n{deps}\n\n[patch.'forc.pub']\nstd = {{ path = \"../std\" }}\n"
+        );
+        fs::write(dir.path().join("Forc.toml"), manifest).unwrap();
+        fs::write(dir.path().join("src/main.sw"), "script;\nfn main() {}\n").unwrap();
+        let manifest_file = ManifestFile::from_dir(dir.path()).unwrap();
+        let member_manifests = manifest_file.member_manifests().unwrap();
+        (dir, member_manifests)
+    }
+
+    #[test]
+    fn std_registry_patch_gives_a_warning_when_std_is_not_from_the_registry() {
+        // The implicit `std` comes from a git source, so the patch has no effect.
+        let (_dir, manifests) = manifests_with_std_registry_patch("");
+        let warnings = unused_std_registry_patch_warnings(&manifests);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("[patch.'forc.pub']"), "{warnings:?}");
+        if std::env::var("FORC_IMPLICIT_STD_PATH").is_err()
+            && std::env::var("FORC_IMPLICIT_STD_GIT").is_err()
+        {
+            assert!(
+                warnings[0].contains("use `[patch.'https://github.com/fuellabs/sway']`"),
+                "{warnings:?}"
+            );
+        }
+
+        // A `std` that the manifest takes from the registry is patched, so there is no warning.
+        let (_dir, manifests) = manifests_with_std_registry_patch("std = \"0.70.1\"");
+        assert!(unused_std_registry_patch_warnings(&manifests).is_empty());
     }
 
     #[test]
