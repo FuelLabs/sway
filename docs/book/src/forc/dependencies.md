@@ -83,6 +83,25 @@ custom_lib = { ipfs = "QmYwAPJzv5CZsnA..." }
 custom_lib = "0.0.1"
 ```
 
+#### Packages of One Git Repository
+
+A package in a Git repository can depend on the other packages of that repository by `path`. This is the `Forc.toml` of a package `outer` that uses a package `inner` from the same repository:
+
+```toml
+[dependencies]
+inner = { path = "../inner" }
+```
+
+When a project depends on `outer` by `git`, Forc takes `inner` from the same repository at the same commit. A project that also depends on `inner` by `git` gets one copy of `inner`. Use the same URL and the same reference in the two entries:
+
+```toml
+[dependencies]
+inner = { git = "https://github.com/FuelLabs/custom_libs", tag = "v1.0.0" }
+outer = { git = "https://github.com/FuelLabs/custom_libs", tag = "v1.0.0" }
+```
+
+This applies when one package in the repository has the name `inner`. If more packages have that name, Forc uses the package at the given path for `outer`, and the project gets a second copy for its own entry.
+
 ## Removing Dependencies
 
 You can remove one or more dependencies using the `forc remove` command:
