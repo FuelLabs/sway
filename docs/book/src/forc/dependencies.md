@@ -144,6 +144,12 @@ forc remove <dep> [--contract-dep] [--package <NAME>] [--manifest-path <PATH>]
   forc remove custom_lib --package my_project
   ```
 
+## The Lock File
+
+The first build of a project writes a `Forc.lock` file next to the manifest. For each git dependency, this file records the commit that the build used. Later builds use the same commits, so a branch or a tag that moves on the remote does not change the build. Commit the file together with the project to get the same dependencies on each machine.
+
+A change to a dependency in `Forc.toml` updates only the entries that the change affects. With the `--locked` flag, a build stops with an error when the lock file needs a change, and the file stays as it is.
+
 ## Updating Dependencies
 
 To update dependencies in your Forc directory you can run:
