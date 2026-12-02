@@ -390,56 +390,64 @@ fn tmp_git_repo_dir(fetch_id: u64, name: &str, repo: &Url) -> PathBuf {
     git_checkouts_directory().join("tmp").join(repo_dir_name)
 }
 
-/// The proxy options for a fetch from the repository at `repo_url`.
+/// The options for a fetch of the given kind.
 ///
-/// libgit2 can find the proxy in the git configuration (`http.proxy`) or in the environment, but
-/// it can use an HTTP proxy only. If the proxy for this repository is of a different kind, for
-/// example SOCKS, the fetch gets no proxy options and connects directly.
-fn proxy_options<'a>(config: &git2::Config, repo_url: &str) -> git2::ProxyOptions<'a> {
-    let proxy = proxy_for(repo_url, config.get_string("http.proxy").ok(), |var| {
-        std::env::var(var).ok()
+/// With `auto_proxy`, libgit2 selects the proxy for the URL of the remote from the git
+/// configuration and the environment. Without it, the fetch connects directly.
+fn fetch_options<'a>(tags: bool, shallow: bool, auto_proxy: bool) -> git2::FetchOptions<'a> {
+    let config = git2::Config::open_default().unwrap();
+
+    // Init auth manager
+    let mut auth_handler = auth::AuthHandler::default_with_config(config);
+
+    // Setup remote callbacks
+    let mut callback = git2::RemoteCallbacks::new();
+    callback.credentials(move |url, username, allowed| {
+        auth_handler.handle_callback(url, username, allowed)
     });
-    let mut proxy_opts = git2::ProxyOptions::new();
-    if proxy.is_none_or(|proxy| is_http_proxy(&proxy)) {
+
+    let mut fetch_opts = git2::FetchOptions::new();
+    fetch_opts.remote_callbacks(callback);
+    if auto_proxy {
+        let mut proxy_opts = git2::ProxyOptions::new();
         proxy_opts.auto();
+        fetch_opts.proxy_options(proxy_opts);
     }
-    proxy_opts
+    if tags {
+        fetch_opts.download_tags(git2::AutotagOption::All);
+    }
+    if shallow {
+        fetch_opts.depth(1);
+    }
+    fetch_opts
 }
 
-/// The proxy that a fetch from `repo_url` uses, if there is one.
+/// Fetch `refspecs` from the remote at `url` into `repo`.
 ///
-/// The proxy of the git configuration comes before the environment. In the environment, the
-/// variable depends on the scheme of the repository URL: a proxy for `http` URLs has no effect on
-/// a fetch from an `https` URL.
-fn proxy_for(
-    repo_url: &str,
-    config_proxy: Option<String>,
-    env_var: impl Fn(&str) -> Option<String>,
-) -> Option<String> {
-    let scheme = repo_url.split_once("://").map(|(scheme, _)| scheme);
-    let env_vars: &[&str] = match scheme {
-        Some(scheme) if scheme.eq_ignore_ascii_case("https") => &["https_proxy", "HTTPS_PROXY"],
-        Some(scheme) if scheme.eq_ignore_ascii_case("http") => &["http_proxy", "HTTP_PROXY"],
-        // A fetch from a different kind of URL, for example a local path, uses no HTTP proxy.
-        _ => return None,
+/// libgit2 selects the proxy, but it can use an HTTP proxy only. If it selects a proxy of a
+/// different kind, for example SOCKS, the fetch connects directly.
+fn fetch_refspecs(
+    repo: &git2::Repository,
+    url: &str,
+    refspecs: &[String],
+    tags: bool,
+    shallow: bool,
+) -> std::result::Result<(), git2::Error> {
+    let fetch = |auto_proxy: bool| {
+        let mut fetch_opts = fetch_options(tags, shallow, auto_proxy);
+        repo.remote_anonymous(url)?
+            .fetch(refspecs, Some(&mut fetch_opts), None)
     };
-    let non_empty = |proxy: String| (!proxy.trim().is_empty()).then_some(proxy);
-    config_proxy.and_then(non_empty).or_else(|| {
-        env_vars
-            .iter()
-            .find_map(|var| env_var(var).and_then(non_empty))
-    })
+    match fetch(true) {
+        Err(error) if is_unsupported_proxy_error(&error) => fetch(false),
+        result => result,
+    }
 }
 
-/// Returns `true` if the given proxy URL is the URL of an HTTP proxy. libgit2 reads a value
-/// without a scheme as the address of an HTTP proxy.
-fn is_http_proxy(proxy: &str) -> bool {
-    match proxy.trim().split_once("://") {
-        Some((scheme, _)) => ["http", "https"]
-            .iter()
-            .any(|http| scheme.eq_ignore_ascii_case(http)),
-        None => true,
-    }
+/// Returns `true` if the fetch failed because the proxy that libgit2 selected is not an HTTP
+/// proxy. The fetch fails before it connects to the proxy or to the remote.
+fn is_unsupported_proxy_error(error: &git2::Error) -> bool {
+    error.class() == git2::ErrorClass::Http && error.message().starts_with("unknown http scheme")
 }
 
 /// The age after which a temporary directory is the rest of an interrupted fetch. A fetch that is
@@ -544,47 +552,21 @@ where
         let _ = std::fs::remove_dir_all(dir);
     });
 
-    let config = git2::Config::open_default().unwrap();
-    let proxy_opts = proxy_options(&config, &source.repo.to_string());
-
-    // Init auth manager
-    let mut auth_handler = auth::AuthHandler::default_with_config(config);
-
-    // Setup remote callbacks
-    let mut callback = git2::RemoteCallbacks::new();
-    callback.credentials(move |url, username, allowed| {
-        auth_handler.handle_callback(url, username, allowed)
-    });
-
     // Initialise the repository.
     let repo = git2::Repository::init(&repo_dir)
         .map_err(|e| anyhow!("failed to init repo at \"{}\": {}", repo_dir.display(), e))?;
 
     // Fetch the necessary references.
     let (refspecs, tags) = git_ref_to_refspecs(&source.reference);
-
-    // Fetch the refspecs.
-    let mut fetch_opts = git2::FetchOptions::new();
-    fetch_opts.remote_callbacks(callback);
-    fetch_opts.proxy_options(proxy_opts);
-
-    if tags {
-        fetch_opts.download_tags(git2::AutotagOption::All);
-    }
-    if shallow {
-        fetch_opts.depth(1);
-    }
     let repo_url_string = source.repo.to_string();
     // Keep the cause in the text, because a caller can print only the outermost message.
-    repo.remote_anonymous(&repo_url_string)?
-        .fetch(&refspecs, Some(&mut fetch_opts), None)
-        .map_err(|e| {
-            anyhow!(
-                "failed to fetch `{}`: {}. Check your connection or run in `--offline` mode",
-                &repo_url_string,
-                e
-            )
-        })?;
+    fetch_refspecs(&repo, &repo_url_string, &refspecs, tags, shallow).map_err(|e| {
+        anyhow!(
+            "failed to fetch `{}`: {}. Check your connection or run in `--offline` mode",
+            &repo_url_string,
+            e
+        )
+    })?;
 
     // Call the user function.
     let output = f(repo)?;
@@ -1076,58 +1058,66 @@ mod local_repo_tests {
         remove_tmp_repos_older_than(&dir.path().join("none"), std::time::Duration::ZERO);
     }
 
-    #[test]
-    fn proxy_of_a_fetch_depends_on_the_scheme_of_the_repository() {
-        let env = |pairs: &'static [(&'static str, &'static str)]| {
-            move |var: &str| {
-                let value = pairs.iter().find(|(name, _)| *name == var);
-                value.map(|(_, value)| value.to_string())
+    /// Start a local server that closes each connection. Returns its port and the count of the
+    /// connections that it got.
+    fn closing_server() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_count = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                server_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
             }
+        });
+        (port, count)
+    }
+
+    #[test]
+    fn fetch_connects_directly_only_if_libgit2_cannot_use_the_proxy() {
+        let connections = |count: &std::sync::atomic::AtomicUsize| {
+            count.load(std::sync::atomic::Ordering::SeqCst)
         };
-        let https_repo = "https://github.com/fuellabs/sway";
-        let socks = "socks5://127.0.0.1:1080";
-        let http = "http://proxy.example.com:8080";
+        let (remote_port, remote_count) = closing_server();
+        let (proxy_port, proxy_count) = closing_server();
+        // libgit2 uses a proxy only for a remote with an `https` URL. The local servers close the
+        // connection, so each fetch is an error; the test looks at who got a connection.
+        let url = format!("https://127.0.0.1:{remote_port}/repo");
+        let refspecs = ["+HEAD:refs/remotes/origin/HEAD".to_string()];
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        // The configuration of the repository comes before the configuration of the user and the
+        // environment.
+        let set_proxy = |proxy: &str| {
+            let mut config = repo.config().unwrap();
+            config.set_str("http.proxy", proxy).unwrap();
+        };
 
-        // The variable for `http` URLs has no effect on a fetch from an `https` URL.
-        let vars = env(&[
-            ("https_proxy", "http://proxy.example.com:8080"),
-            ("http_proxy", "socks5://127.0.0.1:1080"),
-        ]);
-        assert_eq!(proxy_for(https_repo, None, vars).as_deref(), Some(http));
-        assert_eq!(
-            proxy_for("http://example.com/repo", None, vars).as_deref(),
-            Some(socks)
-        );
-        // The upper-case name is used when the lower-case name is not set or is empty.
-        let vars = env(&[
-            ("https_proxy", " "),
-            ("HTTPS_PROXY", "socks5://127.0.0.1:1080"),
-        ]);
-        assert_eq!(proxy_for(https_repo, None, vars).as_deref(), Some(socks));
-        // The git configuration comes first, and an empty value there is no value.
-        let vars = env(&[("https_proxy", "socks5://127.0.0.1:1080")]);
-        let config = |value: &str| Some(value.to_string());
-        assert_eq!(
-            proxy_for(https_repo, config(http), vars).as_deref(),
-            Some(http)
-        );
-        assert_eq!(
-            proxy_for(https_repo, config(""), vars).as_deref(),
-            Some(socks)
-        );
-        // No proxy is set, or the URL is not an HTTP URL.
-        assert_eq!(proxy_for(https_repo, None, env(&[])), None);
-        assert_eq!(proxy_for("file:///tmp/repo", config(http), vars), None);
-        assert_eq!(
-            proxy_for("git@github.com:fuellabs/sway.git", None, vars),
-            None
-        );
+        // libgit2 refuses a SOCKS proxy before it connects.
+        set_proxy(&format!("socks5://127.0.0.1:{proxy_port}"));
+        let mut fetch_opts = fetch_options(false, false, true);
+        let error = repo
+            .remote_anonymous(&url)
+            .unwrap()
+            .fetch(&refspecs, Some(&mut fetch_opts), None)
+            .unwrap_err();
+        assert!(is_unsupported_proxy_error(&error), "{error}");
+        assert_eq!(connections(&remote_count), 0);
 
-        assert!(is_http_proxy(http));
-        assert!(is_http_proxy("HTTPS://user@proxy.example.com"));
-        assert!(is_http_proxy("proxy.example.com:8080"));
-        assert!(!is_http_proxy(socks));
-        assert!(!is_http_proxy("socks5h://127.0.0.1:1080"));
+        // Thus the fetch connects directly to the remote.
+        let error = fetch_refspecs(&repo, &url, &refspecs, false, false).unwrap_err();
+        assert!(!is_unsupported_proxy_error(&error), "{error}");
+        assert!(connections(&remote_count) > 0);
+        assert_eq!(connections(&proxy_count), 0);
+
+        // The fetch uses an HTTP proxy, and an error of that proxy is the error of the fetch.
+        let direct_connections = connections(&remote_count);
+        set_proxy(&format!("http://127.0.0.1:{proxy_port}"));
+        let error = fetch_refspecs(&repo, &url, &refspecs, false, false).unwrap_err();
+        assert!(!is_unsupported_proxy_error(&error), "{error}");
+        assert!(connections(&proxy_count) > 0);
+        assert_eq!(connections(&remote_count), direct_connections);
     }
 
     #[test]

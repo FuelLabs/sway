@@ -78,7 +78,7 @@ A Git dependency takes the URL of the repository and, optionally, one reference:
 custom_lib = { git = "https://github.com/FuelLabs/custom_lib", tag = "v1.0.0" }
 ```
 
-Forc finds the package by its name in the repository, so the package does not need to be at the root of the repository. For a `tag` or a `rev`, Forc fetches the source one time and then uses its local copy. For a branch, Forc looks for new commits in each build that is not offline. For a repository with an `http` or `https` URL, Forc uses the HTTP proxy of the Git configuration or of the environment, if there is one.
+Forc finds the package by its name in the repository, so the package does not need to be at the root of the repository. For a `tag` or a `rev`, Forc fetches the source one time and then uses its local copy. For a branch, Forc looks for new commits in each build that is not offline. For a repository with an `https` URL, Forc uses the HTTP proxy of the Git configuration or of the environment, if there is one.
 
 #### The Standard Library
 
