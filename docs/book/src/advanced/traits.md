@@ -32,6 +32,8 @@ impl Compare for u64 {
 
 The above snippet declares all of the methods in the trait `Compare` for the type `u64`. Now, we have access to both the `equals` and `not_equals` methods for `u64`, as long as the trait `Compare` is in scope.
 
+Note that the methods in a trait declaration, and in an `impl` of that trait, are written without `pub`, as in the examples above. The standard library follows the same convention.
+
 ## Supertraits
 
 When using multiple traits, scenarios often come up where one trait may require functionality from another trait. This is where supertraits come in as they allow you to require a trait when implementing another trait, i.e., a trait with a trait.
