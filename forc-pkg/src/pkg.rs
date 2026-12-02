@@ -905,45 +905,134 @@ fn validate_version(member_manifests: &MemberManifestFiles) -> Result<()> {
     for member_pkg_manifest in member_manifests.values() {
         validate_pkg_version(member_pkg_manifest)?;
     }
-    for warning in unused_std_registry_patch_warnings(member_manifests) {
+    for warning in unused_patch_warnings(member_manifests) {
         println_warning(&warning);
     }
     Ok(())
 }
 
-/// The warnings for each patch of `std` under the registry key that has no effect, because the
-/// `std` of the package does not come from the registry.
+/// The warnings for the patches of the member packages that have no effect, because their key is
+/// not the key of the source of the dependency. Forc does not apply such a patch, and the package
+/// gets a dependency that the patch did not select.
 ///
-/// The implicit `std` came from the registry in earlier versions, so a project can still have
-/// such a patch. Forc does not apply it, and the package gets a `std` that the patch did not
-/// select.
-fn unused_std_registry_patch_warnings(member_manifests: &MemberManifestFiles) -> Vec<String> {
+/// There are two cases:
+///
+/// - A patch of `std` under the registry key, when the `std` of the package does not come from the
+///   registry. The implicit `std` came from the registry in earlier versions, so a project can
+///   still have such a patch.
+/// - A patch under a key that is the repository URL of a git dependency in a different spelling:
+///   other letter case, a `.git` suffix or a `/` at the end. A patch key must be the same text as
+///   the URL in the dependency.
+fn unused_patch_warnings(member_manifests: &MemberManifestFiles) -> Vec<String> {
     use source::reg::REGISTRY_PATCH_KEY;
     use sway_types::constants::STD;
-    let mut warnings = vec![];
+
+    /// A warning, in two parts, and the names of the member packages that it is for.
+    struct Warning {
+        patch: String,
+        reason: String,
+        members: Vec<String>,
+    }
+    /// The patch tables that apply to a package, each with its key.
+    type Patches = Vec<(String, std::collections::BTreeMap<String, Dependency>)>;
+
+    let mut warnings: Vec<Warning> = vec![];
+    // The members of one workspace get their patches from the manifest of the workspace. Read
+    // that manifest one time for the members in one directory, because the read of a workspace
+    // manifest also reads the manifest of each member.
+    let mut patches_of_dir: HashMap<Option<PathBuf>, Patches> = HashMap::new();
+
     for manifest in member_manifests.values() {
-        let Ok(Some(patch)) = manifest.resolve_patch(REGISTRY_PATCH_KEY) else {
+        let parent_dir = manifest.dir().parent().map(Path::to_path_buf);
+        let patches = match patches_of_dir.entry(parent_dir) {
+            hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            hash_map::Entry::Vacant(entry) => {
+                // Most packages have no patch. Do not read the workspace for them.
+                let patches = match manifest.may_have_patches() {
+                    true => manifest
+                        .resolve_patches()
+                        .map(Iterator::collect)
+                        .unwrap_or_default(),
+                    false => vec![],
+                };
+                entry.insert(patches)
+            }
+        };
+        if patches.is_empty() {
             continue;
-        };
-        let Some(std_dep) = patch.get(STD).and_then(|_| manifest.dep(STD)) else {
-            continue;
-        };
-        let advice = match Source::from_manifest_dep(manifest.dir(), STD, std_dep, member_manifests)
-        {
-            Ok(Source::Registry(_)) | Err(_) => continue,
-            Ok(Source::Git(git)) => format!(" To patch it, use `[patch.'{}']`.", git.repo),
-            Ok(_) => String::new(),
-        };
-        let warning = format!(
-            "The patch of `{STD}` in `[patch.'{REGISTRY_PATCH_KEY}']` has no effect, because \
-             `{STD}` does not come from the registry.{advice}"
-        );
-        // A patch in a workspace manifest applies to each member. Give its warning one time.
-        if !warnings.contains(&warning) {
-            warnings.push(warning);
+        }
+        let deps = manifest
+            .deps()
+            .chain(manifest.contract_deps().map(|(n, d)| (n, &d.dependency)));
+        for (dep_name, dep) in deps {
+            let name = dep.package().unwrap_or(dep_name);
+            let Ok(source) = Source::from_manifest_dep(manifest.dir(), name, dep, member_manifests)
+            else {
+                continue;
+            };
+            for (key, _) in patches.iter().filter(|(_, patch)| patch.contains_key(name)) {
+                let reason = match &source {
+                    Source::Registry(_) => continue,
+                    source if key == REGISTRY_PATCH_KEY && name == STD => {
+                        let advice = match source {
+                            Source::Git(git) => {
+                                format!(" To patch it, use `[patch.'{}']`.", git.repo)
+                            }
+                            _ => String::new(),
+                        };
+                        format!("because `{STD}` does not come from the registry.{advice}")
+                    }
+                    Source::Git(git) if is_other_spelling_of_git_url(key, &git.repo) => format!(
+                        "because the key is not the same text as the repository URL of the \
+                         dependency. Use `[patch.'{}']`.",
+                        git.repo
+                    ),
+                    _ => continue,
+                };
+                let patch = format!("The patch of `{name}` in `[patch.'{key}']` has no effect");
+                let member = manifest.project.name.clone();
+                match warnings
+                    .iter_mut()
+                    .find(|w| w.patch == patch && w.reason == reason)
+                {
+                    Some(warning) => warning.members.push(member),
+                    None => warnings.push(Warning {
+                        patch,
+                        reason,
+                        members: vec![member],
+                    }),
+                }
+            }
         }
     }
+
     warnings
+        .into_iter()
+        .map(|mut warning| {
+            warning.members.sort();
+            warning.members.dedup();
+            // A warning that is for each member needs no names.
+            let members = if warning.members.len() == member_manifests.len() {
+                String::new()
+            } else {
+                let names: Vec<_> = warning.members.iter().map(|m| format!("`{m}`")).collect();
+                format!(" for {}", names.join(", "))
+            };
+            format!("{}{members}, {}", warning.patch, warning.reason)
+        })
+        .collect()
+}
+
+/// Returns `true` if `key` is not the text of `repo`, but is the same URL in a different spelling:
+/// other letter case, a `.git` suffix or a `/` at the end.
+fn is_other_spelling_of_git_url(key: &str, repo: &source::git::Url) -> bool {
+    fn normalized(url: &str) -> String {
+        let url = url.trim().trim_end_matches('/');
+        let url = url.strip_suffix(".git").unwrap_or(url);
+        url.trim_end_matches('/').to_lowercase()
+    }
+    let repo = repo.to_string();
+    key != repo && normalized(key) == normalized(&repo)
 }
 
 /// Check minimum forc version given in the package manifest file
@@ -1490,16 +1579,23 @@ fn fetch_pkg_graph(
 ///
 /// Returns `None`, and the dependency stays a `path` dependency, if:
 ///
+/// - the dependency is a contract dependency,
 /// - the parent does not come from a git source,
 /// - the path goes out of the repository checkout, or
 /// - a search by name in the repository does not give exactly this package, which is how a `git`
 ///   dependency finds its package.
+///
+/// A contract dependency stays a `path` dependency because each salt gives a different contract.
+/// One node holds one salt, so two declarations of a contract with different salts need two
+/// nodes.
 fn git_pin_of_path_dep(
     parent: &Pinned,
     dep_name: &str,
     dep_source: &Source,
+    dep_kind: &DepKind,
 ) -> Option<source::git::Pinned> {
-    let (source::Pinned::Git(parent_git), Source::Path(dep_dir)) = (&parent.source, dep_source)
+    let (source::Pinned::Git(parent_git), Source::Path(dep_dir), DepKind::Library) =
+        (&parent.source, dep_source, dep_kind)
     else {
         return None;
     };
@@ -1513,6 +1609,25 @@ fn git_pin_of_path_dep(
     (dep_dir.starts_with(&repo_root)
         && crate::manifest::is_only_match_within(&repo_root, dep_name, dep_dir))
     .then(|| parent_git.clone())
+}
+
+/// If `pkg` is the standard library from a git source, add to the error of its fetch the ways to
+/// get the standard library from a different place.
+///
+/// Each package depends on `std`, so this is the error that a user without access to the
+/// repository sees first, and a build of `forc` with a version that has no tag also gets it.
+fn with_std_source_advice(error: anyhow::Error, pkg: &Pkg) -> anyhow::Error {
+    use sway_types::constants::STD;
+    if pkg.name != STD || !matches!(pkg.source, Source::Git(_)) {
+        return error;
+    }
+    // Keep the cause in the text, because the caller can print only the outermost message.
+    anyhow!(
+        "Failed to get the standard library `{STD}`: {error:#}\n\
+         If the manifest does not declare `{STD}`, these environment variables select a different \
+         source for it: `FORC_IMPLICIT_STD_PATH` (a local directory), `FORC_IMPLICIT_STD_GIT` (a \
+         different repository), `FORC_IMPLICIT_STD_GIT_TAG` and `FORC_IMPLICIT_STD_GIT_BRANCH`."
+    )
 }
 
 /// Visit the unvisited dependencies of the given node and fetch missing nodes as necessary.
@@ -1556,7 +1671,22 @@ fn fetch_deps(
         let source =
             Source::from_manifest_dep_patched(parent_manifest, name, &dep, member_manifests)
                 .context(format!("Failed to source dependency: {dep_name}"))?;
-        let git_pin = git_pin_of_path_dep(&graph[node], name, &source);
+        // The graph can hold a node for this package from the same repository and reference, but
+        // at a commit that is not the commit of the parent: the reference moved between two pins,
+        // or an offline build found an older checkout. The dependency then stays a `path`
+        // dependency, so that the parent builds with the package of its own commit.
+        let git_pin = git_pin_of_path_dep(&graph[node], name, &source, &dep_kind).filter(|pin| {
+            let pkg = Pkg {
+                name: name.to_string(),
+                source: Source::Git(pin.source.clone()),
+            };
+            fetched
+                .get(&pkg)
+                .is_none_or(|&existing| match &graph[existing].source {
+                    source::Pinned::Git(git) => git.commit_hash == pin.commit_hash,
+                    _ => false,
+                })
+        });
         let source = match &git_pin {
             Some(pinned) => Source::Git(pinned.source.clone()),
             None => source,
@@ -1583,7 +1713,10 @@ fn fetch_deps(
                         let sibling = &graph[node].name;
                         Source::pin_git_with_sibling(pinned, sibling, ctx, manifest_map)?
                     }
-                    None => pkg.source.pin(ctx, manifest_map)?,
+                    None => pkg
+                        .source
+                        .pin(ctx, manifest_map)
+                        .map_err(|e| with_std_source_advice(e, pkg))?,
                 };
                 let name = pkg.name.clone();
                 let dep_pinned = Pinned { name, source };
@@ -2918,7 +3051,18 @@ mod test {
     struct RepoPkg {
         dir: &'static str,
         name: &'static str,
+        /// The text of the manifest after the `[dependencies]` line.
         deps: &'static str,
+        is_contract: bool,
+    }
+
+    fn lib(dir: &'static str, name: &'static str, deps: &'static str) -> RepoPkg {
+        RepoPkg {
+            dir,
+            name,
+            deps,
+            is_contract: false,
+        }
     }
 
     fn write_pkg(dir: &Path, name: &str, deps: &str, entry: &str, source: &str) {
@@ -2931,39 +3075,99 @@ mod test {
         fs::write(dir.join("src").join(entry), source).unwrap();
     }
 
-    /// A local git repo with the given library packages in one commit, and the tag `v1` on it.
-    ///
-    /// Returns the directory guard, the URL of the repo and the hash of the commit.
-    fn local_repo(pkgs: &[RepoPkg]) -> (tempfile::TempDir, String, String) {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = git2::Repository::init(dir.path()).unwrap();
-        for pkg in pkgs {
-            write_pkg(
-                &dir.path().join(pkg.dir),
-                pkg.name,
-                pkg.deps,
-                "lib.sw",
-                "library;\n",
-            );
-        }
-        let mut index = repo.index().unwrap();
-        index
-            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
-            .unwrap();
-        index.write().unwrap();
-        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
-        let signature = git2::Signature::now("forc", "forc@example.com").unwrap();
-        let commit = repo
-            .commit(Some("HEAD"), &signature, &signature, "first", &tree, &[])
-            .unwrap();
-        let object = repo.find_object(commit, None).unwrap();
-        repo.tag_lightweight("v1", &object, false).unwrap();
-        let url = format!("file://{}", dir.path().display());
-        (dir, url, commit.to_string())
+    /// A local git repo for the tests. Its directory goes away with this value, and so do the
+    /// checkouts that the test made for the given package names, also when the test fails.
+    struct LocalRepo {
+        dir: tempfile::TempDir,
+        repo: git2::Repository,
+        url: String,
+        pkg_names: Vec<&'static str>,
     }
 
-    /// The build plan of a project with the given `[dependencies]` entries.
-    fn plan_with_deps(deps: &str) -> (tempfile::TempDir, BuildPlan) {
+    impl LocalRepo {
+        /// A repo with the given packages in one commit on `master`, and the tag `v1` on it.
+        ///
+        /// Returns the repo and the hash of the commit.
+        fn new(pkgs: &[RepoPkg]) -> (Self, String) {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = git2::Repository::init(dir.path()).unwrap();
+            repo.set_head("refs/heads/master").unwrap();
+            for pkg in pkgs {
+                let (entry, source) = match pkg.is_contract {
+                    true => ("main.sw", "contract;\n"),
+                    false => ("lib.sw", "library;\n"),
+                };
+                write_pkg(&dir.path().join(pkg.dir), pkg.name, pkg.deps, entry, source);
+            }
+            let url = format!("file://{}", dir.path().display());
+            let pkg_names = pkgs.iter().map(|pkg| pkg.name).collect();
+            let local_repo = Self {
+                dir,
+                repo,
+                url,
+                pkg_names,
+            };
+            let commit = local_repo.commit_all();
+            local_repo.tag("v1", &commit);
+            (local_repo, commit)
+        }
+
+        /// Give the commit the given tag.
+        fn tag(&self, tag: &str, commit: &str) {
+            let object = self.repo.revparse_single(commit).unwrap();
+            self.repo.tag_lightweight(tag, &object, false).unwrap();
+        }
+
+        /// Commit each file of the repo directory to `master`. Returns the hash of the commit.
+        fn commit_all(&self) -> String {
+            let mut index = self.repo.index().unwrap();
+            index
+                .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+                .unwrap();
+            index.write().unwrap();
+            let tree = self.repo.find_tree(index.write_tree().unwrap()).unwrap();
+            let signature = git2::Signature::now("forc", "forc@example.com").unwrap();
+            let parent = self
+                .repo
+                .head()
+                .ok()
+                .and_then(|head| head.peel_to_commit().ok());
+            let parents: Vec<_> = parent.iter().collect();
+            self.repo
+                .commit(
+                    Some("HEAD"),
+                    &signature,
+                    &signature,
+                    "commit",
+                    &tree,
+                    &parents,
+                )
+                .unwrap()
+                .to_string()
+        }
+
+        fn url(&self) -> source::git::Url {
+            source::git::Url::from_str(&self.url).unwrap()
+        }
+
+        /// The checkout directory of the given package at the given commit.
+        fn checkout(&self, name: &str, commit: &str) -> PathBuf {
+            source::git::commit_path(name, &self.url(), commit)
+        }
+    }
+
+    impl Drop for LocalRepo {
+        fn drop(&mut self) {
+            for name in &self.pkg_names {
+                let checkout = self.checkout(name, "commit");
+                let _ = fs::remove_dir_all(checkout.parent().unwrap());
+            }
+        }
+    }
+
+    /// A project with the given `[dependencies]` entries. Returns its directory and its member
+    /// manifests.
+    fn app_with_deps(deps: &str) -> (tempfile::TempDir, MemberManifestFiles) {
         let dir = tempfile::tempdir().unwrap();
         write_pkg(
             dir.path(),
@@ -2974,6 +3178,12 @@ mod test {
         );
         let manifest_file = ManifestFile::from_dir(dir.path()).unwrap();
         let member_manifests = manifest_file.member_manifests().unwrap();
+        (dir, member_manifests)
+    }
+
+    /// The build plan of a project with the given `[dependencies]` entries.
+    fn plan_with_deps(deps: &str) -> (tempfile::TempDir, BuildPlan) {
+        let (dir, member_manifests) = app_with_deps(deps);
         let plan =
             BuildPlan::from_manifests(&member_manifests, false, &IPFSNode::default()).unwrap();
         (dir, plan)
@@ -2989,12 +3199,11 @@ mod test {
             .collect()
     }
 
-    /// Remove the checkouts that a test made for the given package names.
-    fn remove_checkouts(names: &[&str], url: &str, commit: &str) {
-        let repo = source::git::Url::from_str(url).unwrap();
-        for name in names {
-            let checkout = source::git::commit_path(name, &repo, commit);
-            let _ = fs::remove_dir_all(checkout.parent().unwrap());
+    /// The commit of the one node with the given package name, which must have a git source.
+    fn git_commit_of<'a>(plan: &'a BuildPlan, name: &str) -> &'a str {
+        match sources_of(plan, name)[..] {
+            [source::Pinned::Git(pinned)] => &pinned.commit_hash,
+            ref sources => panic!("expected one git node for {name}, found {sources:?}"),
         }
     }
 
@@ -3009,88 +3218,162 @@ mod test {
     fn path_dep_in_git_repo_shares_the_node_of_a_git_dep() {
         let _home_lock = lock_home_dir();
         let (inner, outer) = ("forc_pkg_test_shared_inner", "forc_pkg_test_shared_outer");
-        let (_repo_dir, url, commit) = local_repo(&[
-            RepoPkg {
-                dir: "inner",
-                name: inner,
-                deps: "",
-            },
-            RepoPkg {
-                dir: "outer",
-                name: outer,
-                deps: "forc_pkg_test_shared_inner = { path = \"../inner\" }",
-            },
+        let (repo, commit) = LocalRepo::new(&[
+            lib("inner", inner, ""),
+            lib(
+                "outer",
+                outer,
+                "forc_pkg_test_shared_inner = { path = \"../inner\" }",
+            ),
         ]);
-        let deps = format!(
-            "{inner} = {{ git = \"{url}\", tag = \"v1\" }}\n{outer} = {{ git = \"{url}\", tag = \"v1\" }}"
-        );
-        let (_app_dir, plan) = plan_with_deps(&deps);
+        let url = &repo.url;
+        // The project and `outer` get to `inner` with the same reference, for each kind of
+        // reference.
+        for reference in [
+            ", tag = \"v1\"".to_string(),
+            ", branch = \"master\"".to_string(),
+            format!(", rev = \"{commit}\""),
+            String::new(),
+        ] {
+            let deps = format!(
+                "{inner} = {{ git = \"{url}\"{reference} }}\n{outer} = {{ git = \"{url}\"{reference} }}"
+            );
+            let (_app_dir, plan) = plan_with_deps(&deps);
 
-        // The direct `git` dependency and the `path` dependency of `outer` are one node.
-        let inner_sources = sources_of(&plan, inner);
-        assert_eq!(inner_sources.len(), 1, "{inner_sources:?}");
-        let outer_sources = sources_of(&plan, outer);
-        assert_eq!(inner_sources, outer_sources);
-        let source::Pinned::Git(pinned) = inner_sources[0] else {
-            panic!("expected a git source, found {:?}", inner_sources[0]);
-        };
-        assert_eq!(pinned.commit_hash, commit);
-
-        remove_checkouts(&[inner, outer], &url, &commit);
+            // The direct `git` dependency and the `path` dependency of `outer` are one node.
+            let inner_sources = sources_of(&plan, inner);
+            assert_eq!(inner_sources.len(), 1, "{reference}: {inner_sources:?}");
+            assert_eq!(inner_sources, sources_of(&plan, outer), "{reference}");
+            assert_eq!(git_commit_of(&plan, inner), commit, "{reference}");
+        }
     }
 
     #[test]
     fn path_dep_in_git_repo_gets_the_git_pin_of_its_parent() {
         let _home_lock = lock_home_dir();
         let (inner, outer) = ("forc_pkg_test_pin_inner", "forc_pkg_test_pin_outer");
-        let (_repo_dir, url, commit) = local_repo(&[
-            RepoPkg {
-                dir: "inner",
-                name: inner,
-                deps: "",
-            },
-            RepoPkg {
-                dir: "outer",
-                name: outer,
-                deps: "forc_pkg_test_pin_inner = { path = \"../inner\" }",
-            },
+        let (repo, commit) = LocalRepo::new(&[
+            lib("inner", inner, ""),
+            lib(
+                "outer",
+                outer,
+                "forc_pkg_test_pin_inner = { path = \"../inner\" }",
+            ),
         ]);
-        let deps = format!("{outer} = {{ git = \"{url}\", tag = \"v1\" }}");
+        let deps = format!("{outer} = {{ git = \"{}\", tag = \"v1\" }}", repo.url);
         let (_app_dir, plan) = plan_with_deps(&deps);
 
         assert_eq!(sources_of(&plan, inner), sources_of(&plan, outer));
         // The checkout of `inner` is a copy of the checkout of `outer`.
-        let repo = source::git::Url::from_str(&url).unwrap();
-        let checkout = source::git::commit_path(inner, &repo, &commit);
+        let checkout = repo.checkout(inner, &commit);
         assert!(checkout.join("inner").join("Forc.toml").exists());
         assert!(checkout.join(".forc_index").exists());
+        // The copy leaves no temporary directory.
+        let dirs: Vec<_> = fs::read_dir(checkout.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(dirs, [std::ffi::OsString::from(&commit)]);
 
-        remove_checkouts(&[inner, outer], &url, &commit);
+        // An offline build finds the two checkouts and gives the same plan.
+        let (_app_dir, member_manifests) = app_with_deps(&deps);
+        let offline_plan =
+            BuildPlan::from_manifests(&member_manifests, true, &IPFSNode::default()).unwrap();
+        assert_eq!(git_commit_of(&offline_plan, inner), commit);
+        assert_eq!(git_commit_of(&offline_plan, outer), commit);
+    }
+
+    #[test]
+    fn path_deps_in_git_repo_get_the_git_pin_through_two_levels_and_a_package_alias() {
+        let _home_lock = lock_home_dir();
+        let (bottom, middle, top) = (
+            "forc_pkg_test_levels_bottom",
+            "forc_pkg_test_levels_middle",
+            "forc_pkg_test_levels_top",
+        );
+        let (repo, commit) = LocalRepo::new(&[
+            lib("bottom", bottom, ""),
+            // The dependency has a different name than the package.
+            lib(
+                "nested/middle",
+                middle,
+                "base = { path = \"../../bottom\", package = \"forc_pkg_test_levels_bottom\" }",
+            ),
+            lib(
+                "top",
+                top,
+                "forc_pkg_test_levels_middle = { path = \"../nested/middle\" }",
+            ),
+        ]);
+        let deps = format!("{top} = {{ git = \"{}\", tag = \"v1\" }}", repo.url);
+        let (_app_dir, plan) = plan_with_deps(&deps);
+
+        for name in [bottom, middle, top] {
+            assert_eq!(git_commit_of(&plan, name), commit, "{name}");
+            assert!(repo.checkout(name, &commit).join(".forc_index").exists());
+        }
+        // The edge keeps the name of the dependency in the manifest.
+        let graph = plan.graph();
+        let edge_names: Vec<_> = graph
+            .edge_indices()
+            .filter(|&edge| graph[graph.edge_endpoints(edge).unwrap().1].name == bottom)
+            .map(|edge| graph[edge].name.as_str())
+            .collect();
+        assert_eq!(edge_names, ["base"]);
+    }
+
+    #[test]
+    fn path_dep_in_git_repo_keeps_the_git_source_in_the_lock_file() {
+        let _home_lock = lock_home_dir();
+        let (inner, outer) = ("forc_pkg_test_lock_inner", "forc_pkg_test_lock_outer");
+        let (repo, commit) = LocalRepo::new(&[
+            lib("inner", inner, ""),
+            lib(
+                "outer",
+                outer,
+                "forc_pkg_test_lock_inner = { path = \"../inner\" }",
+            ),
+        ]);
+        let deps = format!("{outer} = {{ git = \"{}\", tag = \"v1\" }}", repo.url);
+        let (app_dir, member_manifests) = app_with_deps(&deps);
+        let lock_path = app_dir.path().join("Forc.lock");
+        let plan_from_lock = |locked: bool| {
+            BuildPlan::from_lock_and_manifests(
+                &lock_path,
+                &member_manifests,
+                locked,
+                false,
+                &IPFSNode::default(),
+            )
+        };
+
+        // The first plan writes the lock file.
+        plan_from_lock(false).unwrap();
+        let lock = fs::read_to_string(&lock_path).unwrap();
+        assert_eq!(lock.matches(&format!("#{commit}")).count(), 2, "{lock}");
+        assert!(!lock.contains("path+"), "{lock}");
+
+        // The lock file is complete: a plan with `--locked` needs no change to it.
+        let plan = plan_from_lock(true).unwrap();
+        assert_eq!(git_commit_of(&plan, inner), commit);
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), lock);
     }
 
     #[test]
     fn path_dep_with_an_ambiguous_name_stays_a_path_dep() {
         let _home_lock = lock_home_dir();
         let (inner, outer) = ("forc_pkg_test_dup_inner", "forc_pkg_test_dup_outer");
-        let (_repo_dir, url, commit) = local_repo(&[
-            RepoPkg {
-                dir: "inner",
-                name: inner,
-                deps: "",
-            },
+        let (repo, _commit) = LocalRepo::new(&[
+            lib("inner", inner, ""),
             // A second package with the name of `inner`. A search by name cannot tell them apart.
-            RepoPkg {
-                dir: "fixtures/inner",
-                name: inner,
-                deps: "",
-            },
-            RepoPkg {
-                dir: "outer",
-                name: outer,
-                deps: "forc_pkg_test_dup_inner = { path = \"../inner\" }",
-            },
+            lib("fixtures/inner", inner, ""),
+            lib(
+                "outer",
+                outer,
+                "forc_pkg_test_dup_inner = { path = \"../inner\" }",
+            ),
         ]);
-        let deps = format!("{outer} = {{ git = \"{url}\", tag = \"v1\" }}");
+        let deps = format!("{outer} = {{ git = \"{}\", tag = \"v1\" }}", repo.url);
         let (_app_dir, plan) = plan_with_deps(&deps);
 
         let inner_sources = sources_of(&plan, inner);
@@ -3105,18 +3388,174 @@ mod test {
         let manifest = &plan.manifest_map()[&graph[node].id()];
         assert!(manifest.dir().ends_with("inner"));
         assert!(!manifest.dir().ends_with("fixtures/inner"));
-
-        remove_checkouts(&[outer], &url, &commit);
     }
 
-    /// The member manifests of a project with the given `[dependencies]` entries and a patch
-    /// of `std` under the registry key.
-    fn manifests_with_std_registry_patch(deps: &str) -> (tempfile::TempDir, MemberManifestFiles) {
+    #[test]
+    fn path_dep_with_a_different_reference_than_the_git_dep_is_a_second_node() {
+        let _home_lock = lock_home_dir();
+        let (inner, outer) = ("forc_pkg_test_refs_inner", "forc_pkg_test_refs_outer");
+        let (repo, commit) = LocalRepo::new(&[
+            lib("inner", inner, ""),
+            lib(
+                "outer",
+                outer,
+                "forc_pkg_test_refs_inner = { path = \"../inner\" }",
+            ),
+        ]);
+        let url = &repo.url;
+        let deps = format!(
+            "{inner} = {{ git = \"{url}\", tag = \"v1\" }}\n{outer} = {{ git = \"{url}\", branch = \"master\" }}"
+        );
+        let (_app_dir, plan) = plan_with_deps(&deps);
+
+        // A tag and a branch are two sources, also when they give the same commit.
+        let inner_sources = sources_of(&plan, inner);
+        assert_eq!(inner_sources.len(), 2, "{inner_sources:?}");
+        for source in inner_sources {
+            let source::Pinned::Git(pinned) = source else {
+                panic!("expected a git source, found {source:?}");
+            };
+            assert_eq!(pinned.commit_hash, commit);
+        }
+    }
+
+    #[test]
+    fn path_dep_stays_a_path_dep_when_the_git_dep_has_a_different_commit() {
+        let _home_lock = lock_home_dir();
+        let (inner, outer) = ("forc_pkg_test_drift_inner", "forc_pkg_test_drift_outer");
+        let (repo, first) = LocalRepo::new(&[
+            lib("inner", inner, ""),
+            lib(
+                "outer",
+                outer,
+                "forc_pkg_test_drift_inner = { path = \"../inner\" }",
+            ),
+        ]);
+        let url = &repo.url;
+        let inner_dep = format!("{inner} = {{ git = \"{url}\", branch = \"master\" }}");
+        let outer_dep = format!("{outer} = {{ git = \"{url}\", branch = \"master\" }}");
+
+        // The cache gets `inner` at the first commit, and `outer` at the second commit.
+        plan_with_deps(&inner_dep);
+        fs::write(repo.dir.path().join("inner/src/lib.sw"), "library;\n// 2\n").unwrap();
+        let second = repo.commit_all();
+        plan_with_deps(&outer_dep);
+        fs::remove_dir_all(repo.checkout(inner, &second)).unwrap();
+
+        // An offline build pins `inner` to the first commit and `outer` to the second commit.
+        let (_app_dir, member_manifests) = app_with_deps(&format!("{inner_dep}\n{outer_dep}"));
+        let plan =
+            BuildPlan::from_manifests(&member_manifests, true, &IPFSNode::default()).unwrap();
+        assert_eq!(git_commit_of(&plan, outer), second);
+
+        // `outer` does not use the node of the first commit. It gets the package of its own
+        // commit, as a `path` dependency in its checkout.
+        let graph = plan.graph();
+        let inner_nodes: Vec<_> = graph
+            .node_indices()
+            .filter(|&node| graph[node].name == inner)
+            .collect();
+        assert_eq!(inner_nodes.len(), 2, "{:?}", sources_of(&plan, inner));
+        let outer_node = graph
+            .node_indices()
+            .find(|&node| graph[node].name == outer)
+            .unwrap();
+        for node in inner_nodes {
+            let is_dep_of_outer = graph.contains_edge(outer_node, node);
+            let manifest_dir = plan.manifest_map()[&graph[node].id()].dir().to_path_buf();
+            match &graph[node].source {
+                source::Pinned::Git(pinned) => {
+                    assert_eq!(pinned.commit_hash, first);
+                    assert!(!is_dep_of_outer);
+                }
+                source::Pinned::Path(_) => {
+                    assert!(is_dep_of_outer);
+                    let outer_checkout = repo.checkout(outer, &second).canonicalize().unwrap();
+                    assert!(manifest_dir.starts_with(outer_checkout), "{manifest_dir:?}");
+                }
+                source => panic!("unexpected source {source:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn contract_path_dep_in_git_repo_stays_a_path_dep() {
+        let _home_lock = lock_home_dir();
+        let (ctr, outer) = ("forc_pkg_test_salt_ctr", "forc_pkg_test_salt_outer");
+        let (repo, commit) = LocalRepo::new(&[
+            RepoPkg {
+                dir: "ctr",
+                name: ctr,
+                deps: "",
+                is_contract: true,
+            },
+            RepoPkg {
+                dir: "outer",
+                name: outer,
+                deps: "\n[contract-dependencies]\n\
+                       forc_pkg_test_salt_ctr = { path = \"../ctr\", salt = \"0x0000000000000000000000000000000000000000000000000000000000000001\" }",
+                is_contract: true,
+            },
+        ]);
+        let url = &repo.url;
+        // The project declares the two contracts by `git`, and `ctr` with a different salt than
+        // `outer` does.
+        let deps = format!(
+            "\n[contract-dependencies]\n\
+             {ctr} = {{ git = \"{url}\", tag = \"v1\", salt = \"0x0000000000000000000000000000000000000000000000000000000000000002\" }}\n\
+             {outer} = {{ git = \"{url}\", tag = \"v1\" }}"
+        );
+        let (_app_dir, plan) = plan_with_deps(&deps);
+
+        // One node holds one salt, so the two declarations of `ctr` are two nodes.
+        let mut ctr_sources = sources_of(&plan, ctr);
+        ctr_sources.sort_by_key(|source| matches!(source, source::Pinned::Path(_)));
+        match ctr_sources[..] {
+            [source::Pinned::Git(pinned), source::Pinned::Path(_)] => {
+                assert_eq!(pinned.commit_hash, commit)
+            }
+            ref sources => panic!("unexpected sources {sources:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_of_a_checkout_keeps_a_symbolic_link() {
+        let _home_lock = lock_home_dir();
+        let (inner, outer) = ("forc_pkg_test_link_inner", "forc_pkg_test_link_outer");
+        let (repo, _first) = LocalRepo::new(&[
+            lib("inner", inner, ""),
+            lib(
+                "outer",
+                outer,
+                "forc_pkg_test_link_inner = { path = \"../inner\" }",
+            ),
+        ]);
+        std::os::unix::fs::symlink("inner", repo.dir.path().join("link")).unwrap();
+        let commit = repo.commit_all();
+        let deps = format!(
+            "{outer} = {{ git = \"{}\", branch = \"master\" }}",
+            repo.url
+        );
+        let (_app_dir, plan) = plan_with_deps(&deps);
+
+        assert_eq!(git_commit_of(&plan, inner), commit);
+        let link = repo.checkout(inner, &commit).join("link");
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("inner"));
+    }
+
+    /// The member manifests of a project with the given `[dependencies]` entries and the given
+    /// `[patch]` tables.
+    fn manifests_with_patch(deps: &str, patch: &str) -> (tempfile::TempDir, MemberManifestFiles) {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(dir.path().join("src")).unwrap();
         let manifest = format!(
             "[project]\nauthors = [\"forc\"]\nentry = \"main.sw\"\nlicense = \"Apache-2.0\"\n\
-             name = \"app\"\n\n[dependencies]\n{deps}\n\n[patch.'forc.pub']\nstd = {{ path = \"../std\" }}\n"
+             name = \"app\"\n\n[dependencies]\n{deps}\n\n{patch}\n"
         );
         fs::write(dir.path().join("Forc.toml"), manifest).unwrap();
         fs::write(dir.path().join("src/main.sw"), "script;\nfn main() {}\n").unwrap();
@@ -3125,16 +3564,26 @@ mod test {
         (dir, member_manifests)
     }
 
+    const STD_REGISTRY_PATCH: &str = "[patch.'forc.pub']\nstd = { path = \"../std\" }";
+
+    /// Returns `true` if the implicit `std` of this test run is the default one.
+    fn implicit_std_is_default() -> bool {
+        ["PATH", "GIT", "GIT_TAG", "GIT_BRANCH"]
+            .iter()
+            .all(|var| std::env::var(format!("FORC_IMPLICIT_STD_{var}")).is_err())
+    }
+
     #[test]
     fn std_registry_patch_gives_a_warning_when_std_is_not_from_the_registry() {
         // The implicit `std` comes from a git source, so the patch has no effect.
-        let (_dir, manifests) = manifests_with_std_registry_patch("");
-        let warnings = unused_std_registry_patch_warnings(&manifests);
+        let (_dir, manifests) = manifests_with_patch("", STD_REGISTRY_PATCH);
+        let warnings = unused_patch_warnings(&manifests);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("[patch.'forc.pub']"), "{warnings:?}");
-        if std::env::var("FORC_IMPLICIT_STD_PATH").is_err()
-            && std::env::var("FORC_IMPLICIT_STD_GIT").is_err()
-        {
+        assert!(
+            warnings[0].starts_with("The patch of `std` in `[patch.'forc.pub']` has no effect,"),
+            "{warnings:?}"
+        );
+        if implicit_std_is_default() {
             assert!(
                 warnings[0].contains("use `[patch.'https://github.com/fuellabs/sway']`"),
                 "{warnings:?}"
@@ -3142,8 +3591,106 @@ mod test {
         }
 
         // A `std` that the manifest takes from the registry is patched, so there is no warning.
-        let (_dir, manifests) = manifests_with_std_registry_patch("std = \"0.70.1\"");
-        assert!(unused_std_registry_patch_warnings(&manifests).is_empty());
+        let (_dir, manifests) = manifests_with_patch("std = \"0.70.1\"", STD_REGISTRY_PATCH);
+        assert!(unused_patch_warnings(&manifests).is_empty());
+
+        // A manifest without a patch gives no warning.
+        let (_dir, manifests) = manifests_with_patch("", "");
+        assert!(unused_patch_warnings(&manifests).is_empty());
+    }
+
+    #[test]
+    fn std_registry_patch_warning_names_the_members_of_a_workspace_that_it_is_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_member = |name: &str, deps: &str| {
+            let member_dir = dir.path().join(name);
+            fs::create_dir_all(member_dir.join("src")).unwrap();
+            let manifest = format!(
+                "[project]\nauthors = [\"forc\"]\nentry = \"lib.sw\"\nlicense = \"Apache-2.0\"\n\
+                 name = \"{name}\"\n\n[dependencies]\n{deps}\n"
+            );
+            fs::write(member_dir.join("Forc.toml"), manifest).unwrap();
+            fs::write(member_dir.join("src/lib.sw"), "library;\n").unwrap();
+        };
+        write_member("from_git_one", "");
+        write_member("from_git_two", "");
+        write_member("from_registry", "std = \"0.70.1\"");
+        let workspace = |members: &str| {
+            let manifest = format!("[workspace]\nmembers = [{members}]\n\n{STD_REGISTRY_PATCH}\n");
+            fs::write(dir.path().join("Forc.toml"), manifest).unwrap();
+            ManifestFile::from_dir(dir.path())
+                .unwrap()
+                .member_manifests()
+                .unwrap()
+        };
+
+        // The patch applies to one member, so the warning names the other two members.
+        let manifests = workspace("\"from_git_one\", \"from_git_two\", \"from_registry\"");
+        let warnings = unused_patch_warnings(&manifests);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with(
+                "The patch of `std` in `[patch.'forc.pub']` has no effect for `from_git_one`, \
+                 `from_git_two`, because"
+            ),
+            "{warnings:?}"
+        );
+
+        // The patch applies to no member, so the one warning needs no names.
+        let manifests = workspace("\"from_git_one\", \"from_git_two\"");
+        let warnings = unused_patch_warnings(&manifests);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("has no effect, because"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn patch_key_in_a_different_spelling_than_the_git_url_gives_a_warning() {
+        let dep = "dep = { git = \"https://example.com/Org/Repo\", tag = \"v1\" }";
+        let patch = |key: &str| format!("[patch.'{key}']\ndep = {{ path = \"../dep\" }}");
+
+        for key in [
+            "https://example.com/org/repo",
+            "https://example.com/Org/Repo.git",
+            "https://example.com/Org/Repo/",
+        ] {
+            let (_dir, manifests) = manifests_with_patch(dep, &patch(key));
+            let warnings = unused_patch_warnings(&manifests);
+            assert_eq!(warnings.len(), 1, "{key}: {warnings:?}");
+            assert_eq!(
+                warnings[0],
+                format!(
+                    "The patch of `dep` in `[patch.'{key}']` has no effect, because the key is \
+                     not the same text as the repository URL of the dependency. Use \
+                     `[patch.'https://example.com/Org/Repo']`."
+                )
+            );
+        }
+
+        // The same text is a patch that applies, and the URL of a different repository is not a
+        // different spelling.
+        for key in [
+            "https://example.com/Org/Repo",
+            "https://example.com/Org/Other",
+        ] {
+            let (_dir, manifests) = manifests_with_patch(dep, &patch(key));
+            assert!(unused_patch_warnings(&manifests).is_empty(), "{key}");
+        }
+
+        // The usual case: the repository of the implicit `std` with the letter case of its
+        // organization name.
+        if implicit_std_is_default() {
+            let patch = "[patch.'https://github.com/FuelLabs/sway']\nstd = { path = \"../std\" }";
+            let (_dir, manifests) = manifests_with_patch("", patch);
+            let warnings = unused_patch_warnings(&manifests);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(
+                warnings[0].ends_with("Use `[patch.'https://github.com/fuellabs/sway']`."),
+                "{warnings:?}"
+            );
+        }
     }
 
     #[test]

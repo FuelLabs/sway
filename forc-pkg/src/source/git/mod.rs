@@ -73,6 +73,10 @@ type HeadWithTime = (String, i64);
 
 const DEFAULT_REMOTE_NAME: &str = "origin";
 
+/// The name of the index file in a checkout. It is the last file that a checkout gets, so a
+/// checkout that has it is complete.
+const INDEX_FILE_NAME: &str = ".forc_index";
+
 /// Everything needed to recognize a checkout in offline mode
 ///
 /// Since we are omitting `.git` folder to save disk space, we need an indexing file
@@ -158,7 +162,7 @@ impl source::Pin for Source {
             let (_local_path, commit_hash) =
                 search_source_locally(ctx.name(), self)?.ok_or_else(|| {
                     anyhow!(
-                        "Unable to fetch pkg {:?} from  {:?} in offline mode",
+                        "Unable to fetch pkg {:?} from {} in offline mode",
                         ctx.name(),
                         self.repo
                     )
@@ -205,7 +209,15 @@ impl source::Fetch for Pinned {
         // https://github.com/FuelLabs/sway/issues/7075
         {
             let _guard = lock.write()?;
-            if !repo_path.exists() {
+            // A directory without the index file is the rest of an interrupted checkout.
+            if !is_complete_checkout(repo_path) {
+                if ctx.offline() {
+                    bail!(
+                        "Unable to fetch pkg {:?} from {} in offline mode",
+                        ctx.name(),
+                        self.source.repo
+                    );
+                }
                 println_action_green(
                     "Fetching",
                     &format!("{} {}", ansiterm::Style::new().bold().paint(ctx.name), self),
@@ -378,6 +390,28 @@ fn tmp_git_repo_dir(fetch_id: u64, name: &str, repo: &Url) -> PathBuf {
     git_checkouts_directory().join("tmp").join(repo_dir_name)
 }
 
+/// The age after which a temporary repo is the rest of an interrupted fetch. A fetch that is in
+/// progress is much younger.
+const MAX_TMP_REPO_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Remove each directory in `tmp_dir` that has had no change for at least `age`.
+fn remove_tmp_repos_older_than(tmp_dir: &Path, age: std::time::Duration) {
+    let Ok(entries) = fs::read_dir(tmp_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_old = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|elapsed| elapsed >= age);
+        if is_old {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Given a git reference, build a list of `refspecs` required for the fetch operation.
 ///
 /// Also returns whether or not our reference implies we require fetching tags.
@@ -442,6 +476,11 @@ where
     if repo_dir.exists() {
         let _ = std::fs::remove_dir_all(&repo_dir);
     }
+    // An interrupted fetch cannot remove its temporary repo. Remove the ones that are too old to
+    // be in use.
+    if let Some(tmp_dir) = repo_dir.parent() {
+        remove_tmp_repos_older_than(tmp_dir, MAX_TMP_REPO_AGE);
+    }
 
     // Add a guard to ensure cleanup happens if we got out of scope whether by
     // returning or panicking.
@@ -470,6 +509,10 @@ where
     // Fetch the refspecs.
     let mut fetch_opts = git2::FetchOptions::new();
     fetch_opts.remote_callbacks(callback);
+    // Use the proxy of the git configuration or of the environment, if there is one.
+    let mut proxy_opts = git2::ProxyOptions::new();
+    proxy_opts.auto();
+    fetch_opts.proxy_options(proxy_opts);
 
     if tags {
         fetch_opts.download_tags(git2::AutotagOption::All);
@@ -546,6 +589,55 @@ pub fn commit_path(name: &str, repo: &Url, commit_hash: &str) -> PathBuf {
         .join(commit_hash)
 }
 
+/// Returns `true` if the directory at `path` is a complete checkout.
+fn is_complete_checkout(path: &Path) -> bool {
+    path.join(INDEX_FILE_NAME).is_file()
+}
+
+/// The temporary directory in which this process prepares the checkout at `path`.
+///
+/// A checkout gets its final name only when it is complete, so an interrupted fetch or copy never
+/// leaves a directory that looks like a checkout.
+fn tmp_checkout_path(path: &Path) -> PathBuf {
+    path.with_extension(format!(
+        "{TMP_CHECKOUT_EXTENSION_PREFIX}{}",
+        std::process::id()
+    ))
+}
+
+const TMP_CHECKOUT_EXTENSION_PREFIX: &str = "tmp-";
+
+/// Remove the temporary directories that interrupted fetches or copies of the checkout at `path`
+/// left behind.
+///
+/// NOTE: This function assumes that the caller has the write lock of the checkout path, so that no
+/// other process prepares this checkout at the same time.
+fn remove_stale_tmp_checkouts(path: &Path) {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return;
+    };
+    let prefix = format!("{name}.{TMP_CHECKOUT_EXTENSION_PREFIX}");
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Give the directory at `tmp_path`, a complete checkout, its final name `path`.
+fn publish_checkout(tmp_path: &Path, path: &Path) -> Result<()> {
+    // A directory at `path` is the rest of an interrupted checkout of an earlier version.
+    if path.exists() {
+        fs::remove_dir_all(path)?;
+    }
+    fs::rename(tmp_path, path)?;
+    Ok(())
+}
+
 /// Give the package `name` a checkout of the pinned commit that is a copy of the checkout of
 /// `sibling`, a package from the same repository at the same commit.
 ///
@@ -557,20 +649,22 @@ pub(crate) fn checkout_from_sibling(name: &str, sibling: &str, pinned: &Pinned) 
     // Co-ordinate access to the two git checkout directories using advisory file locks.
     let mut lock = forc_util::path_lock(&path)?;
     let _guard = lock.write()?;
-    if path.exists() {
+    if is_complete_checkout(&path) {
         return Ok(());
     }
     let sibling_lock = forc_util::path_lock(&sibling_path)?;
     let _sibling_guard = sibling_lock.read()?;
-    // Copy to a temporary directory first, so that an incomplete copy is never used as a checkout.
-    let tmp_path = path.with_extension(format!("tmp-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp_path);
-    let copied =
-        copy_dir(&sibling_path, &tmp_path).and_then(|()| Ok(fs::rename(&tmp_path, &path)?));
-    if copied.is_err() {
-        let _ = fs::remove_dir_all(&tmp_path);
+    if !is_complete_checkout(&sibling_path) {
+        bail!("no complete checkout at {}", sibling_path.display());
     }
-    copied
+    // Copy to a temporary directory first, so that an incomplete copy is never used as a checkout.
+    remove_stale_tmp_checkouts(&path);
+    let tmp_path = tmp_checkout_path(&path);
+    let _cleanup_guard = scopeguard::guard(&tmp_path, |dir| {
+        let _ = fs::remove_dir_all(dir);
+    });
+    copy_dir(&sibling_path, &tmp_path)?;
+    publish_checkout(&tmp_path, &path)
 }
 
 /// Copy the directories, the files and the symbolic links of `from` into the new directory `to`.
@@ -635,16 +729,19 @@ fn checkout_pinned(
         repo.find_commit(id)?;
         repo.set_head_detached(id)?;
 
-        // If the directory exists, remove it. Note that we already check for an existing,
-        // cached checkout directory for re-use prior to reaching the `fetch` function.
-        if path.exists() {
-            let _ = fs::remove_dir_all(path);
-        }
-        fs::create_dir_all(path)?;
+        // Check out to a temporary directory first, so that an interrupted checkout is never
+        // used as a checkout. Note that we already check for an existing, cached checkout
+        // directory for re-use prior to reaching the `fetch` function.
+        remove_stale_tmp_checkouts(path);
+        let tmp_path = tmp_checkout_path(path);
+        let _cleanup_guard = scopeguard::guard(&tmp_path, |dir| {
+            let _ = fs::remove_dir_all(dir);
+        });
+        fs::create_dir_all(&tmp_path)?;
 
-        // Checkout HEAD to the target directory.
+        // Checkout HEAD to the temporary directory.
         let mut checkout = git2::build::CheckoutBuilder::new();
-        checkout.force().target_dir(path);
+        checkout.force().target_dir(&tmp_path);
         repo.checkout_head(Some(&mut checkout))?;
 
         // Fetch HEAD time and create an index
@@ -659,144 +756,70 @@ fn checkout_pinned(
             pinned.commit_hash.clone(),
         );
 
-        // Write the index file
+        // Write the index file. It is the last file of the checkout.
         fs::write(
-            path.join(".forc_index"),
+            tmp_path.join(INDEX_FILE_NAME),
             serde_json::to_string(&source_index)?,
         )?;
-        Ok(())
+        publish_checkout(&tmp_path, path)
     })
 }
 
-/// Search local checkout dir for git sources, for non-branch git references tries to find the
-/// exact match. For branch references, tries to find the most recent repo present locally with the given repo
+/// Search the local checkouts of the given package from the repository of the given source.
+///
+/// For a tag or a revision, this finds a checkout of that exact reference. For a branch, it finds
+/// the checkout of the branch with the newest commit. If more checkouts match, the result is the
+/// one with the newest commit.
+///
+/// Checkouts of other repositories never match, also when the name of their package or of their
+/// reference is the same.
 pub(crate) fn search_source_locally(
     name: &str,
     git_source: &Source,
 ) -> Result<Option<(PathBuf, String)>> {
-    // In the checkouts dir iterate over dirs whose name starts with `name`
-    let checkouts_dir = git_checkouts_directory();
-    match &git_source.reference {
-        Reference::Branch(branch) => {
-            // Collect repos from this branch with their HEAD time
-            let repos_from_branch = collect_local_repos_with_branch(checkouts_dir, name, branch)?;
-            // Get the newest repo by their HEAD commit times
-            let newest_branch_repo = repos_from_branch
-                .into_iter()
-                .max_by_key(|&(_, (_, time))| time)
-                .map(|(repo_path, (hash, _))| (repo_path, hash));
-            Ok(newest_branch_repo)
-        }
-        _ => find_exact_local_repo_with_reference(checkouts_dir, name, &git_source.reference),
-    }
-}
-
-/// Search and collect repos from checkouts_dir that are from given branch and for the given package
-fn collect_local_repos_with_branch(
-    checkouts_dir: PathBuf,
-    package_name: &str,
-    branch_name: &str,
-) -> Result<Vec<(PathBuf, HeadWithTime)>> {
-    let mut list_of_repos = Vec::new();
-    with_search_checkouts(checkouts_dir, package_name, |repo_index, repo_dir_path| {
-        // Check if the repo's HEAD commit to verify it is from desired branch
-        if let Reference::Branch(branch) = repo_index.git_reference {
-            if branch == branch_name {
-                list_of_repos.push((repo_dir_path, repo_index.head_with_time));
-            }
-        }
-        Ok(())
-    })?;
-    Ok(list_of_repos)
-}
-
-/// Search an exact reference in locally available repos
-fn find_exact_local_repo_with_reference(
-    checkouts_dir: PathBuf,
-    package_name: &str,
-    git_reference: &Reference,
-) -> Result<Option<(PathBuf, String)>> {
-    let mut found_local_repo = None;
-    if let Reference::Tag(tag) = git_reference {
-        found_local_repo = find_repo_with_tag(tag, package_name, checkouts_dir)?;
-    } else if let Reference::Rev(rev) = git_reference {
-        found_local_repo = find_repo_with_rev(rev, package_name, checkouts_dir)?;
-    }
-    Ok(found_local_repo)
-}
-
-/// Search and find the match repo between the given tag and locally available options
-fn find_repo_with_tag(
-    tag: &str,
-    package_name: &str,
-    checkouts_dir: PathBuf,
-) -> Result<Option<(PathBuf, String)>> {
-    let mut found_local_repo = None;
-    with_search_checkouts(checkouts_dir, package_name, |repo_index, repo_dir_path| {
-        // Get current head of the repo
-        let current_head = repo_index.head_with_time.0;
-        if let Reference::Tag(curr_repo_tag) = repo_index.git_reference {
-            if curr_repo_tag == tag {
-                found_local_repo = Some((repo_dir_path, current_head));
-            }
-        }
-        Ok(())
-    })?;
-    Ok(found_local_repo)
-}
-
-/// Search and find the match repo between the given rev and locally available options
-fn find_repo_with_rev(
-    rev: &str,
-    package_name: &str,
-    checkouts_dir: PathBuf,
-) -> Result<Option<(PathBuf, String)>> {
-    let mut found_local_repo = None;
-    with_search_checkouts(checkouts_dir, package_name, |repo_index, repo_dir_path| {
-        // Get current head of the repo
-        let current_head = repo_index.head_with_time.0;
-        if let Reference::Rev(curr_repo_rev) = repo_index.git_reference {
-            if curr_repo_rev == rev {
-                found_local_repo = Some((repo_dir_path, current_head));
-            }
-        }
-        Ok(())
-    })?;
-    Ok(found_local_repo)
-}
-
-/// Search local checkouts directory and apply the given function. This is used for iterating over
-/// possible options of a given package.
-fn with_search_checkouts<F>(checkouts_dir: PathBuf, package_name: &str, mut f: F) -> Result<()>
-where
-    F: FnMut(SourceIndex, PathBuf) -> Result<()>,
-{
-    for entry in fs::read_dir(checkouts_dir)? {
-        let entry = entry?;
-        let folder_name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| anyhow!("invalid folder name"))?;
-        if folder_name.starts_with(package_name) {
-            // Search if the dir we are looking starts with the name of our package
-            for repo_dir in fs::read_dir(entry.path())? {
-                // Iterate over all dirs inside the `name-***` directory and try to open repo from
-                // each dirs inside this one
-                let repo_dir = repo_dir
-                    .map_err(|e| anyhow!("Cannot find local repo at checkouts dir {}", e))?;
-                if repo_dir.file_type()?.is_dir() {
-                    // Get the path of the current repo
-                    let repo_dir_path = repo_dir.path();
-                    // Get the index file from the found path
-                    if let Ok(index_file) = fs::read_to_string(repo_dir_path.join(".forc_index")) {
-                        let index = serde_json::from_str(&index_file)?;
-                        f(index, repo_dir_path)?;
-                    }
-                }
-            }
+    let is_match = |reference: &Reference| match (&git_source.reference, reference) {
+        (Reference::Branch(wanted), Reference::Branch(found)) => wanted == found,
+        (Reference::Tag(wanted), Reference::Tag(found)) => wanted == found,
+        (Reference::Rev(wanted), Reference::Rev(found)) => wanted == found,
+        _ => false,
+    };
+    let mut newest: Option<(PathBuf, HeadWithTime)> = None;
+    for (checkout, index) in local_checkouts(name, &git_source.repo)? {
+        let is_newer = newest
+            .as_ref()
+            .is_none_or(|(_, (_, time))| index.head_with_time.1 > *time);
+        if is_match(&index.git_reference) && is_newer {
+            newest = Some((checkout, index.head_with_time));
         }
     }
-    Ok(())
+    Ok(newest.map(|(checkout, (commit_hash, _))| (checkout, commit_hash)))
+}
+
+/// The complete local checkouts of the given package from the given repository, each with its
+/// index.
+fn local_checkouts(name: &str, repo: &Url) -> Result<Vec<(PathBuf, SourceIndex)>> {
+    let repo_dir = git_checkouts_directory().join(git_repo_dir_name(name, repo));
+    let mut checkouts = vec![];
+    if !repo_dir.is_dir() {
+        return Ok(checkouts);
+    }
+    // Each directory in the `<name>-<repo_url_hash>` directory is the checkout of one commit.
+    let mut commit_dirs = fs::read_dir(&repo_dir)?
+        .map(|entry| Ok(entry?.path()))
+        .collect::<Result<Vec<_>>>()?;
+    // The order of `read_dir` depends on the platform.
+    commit_dirs.sort();
+    for commit_dir in commit_dirs {
+        // A temporary directory of an interrupted fetch is not a checkout.
+        if commit_dir.extension().is_some() {
+            continue;
+        }
+        if let Ok(index_file) = fs::read_to_string(commit_dir.join(INDEX_FILE_NAME)) {
+            let index = serde_json::from_str(&index_file)?;
+            checkouts.push((commit_dir, index));
+        }
+    }
+    Ok(checkouts)
 }
 
 #[test]
@@ -896,9 +919,32 @@ mod local_repo_tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Remove the checkouts that a test made for the given package name.
-    fn remove_checkouts(name: &str, repo: &Url) {
-        let _ = fs::remove_dir_all(git_checkouts_directory().join(git_repo_dir_name(name, repo)));
+    /// Removes the checkouts that a test made for the given package name, also when the test
+    /// fails.
+    struct RemoveCheckouts<'a>(&'a str, &'a Url);
+
+    impl Drop for RemoveCheckouts<'_> {
+        fn drop(&mut self) {
+            let dir = git_checkouts_directory().join(git_repo_dir_name(self.0, self.1));
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    fn tag_source(repo: &Url) -> Source {
+        Source {
+            repo: repo.clone(),
+            reference: Reference::Tag("v1".to_string()),
+        }
+    }
+
+    fn pin_ctx<'a>(name: &'a str, pinned: &Pinned, offline: bool) -> source::PinCtx<'a> {
+        source::PinCtx {
+            fetch_id: 4,
+            path_root: source::PinnedId::new(name, &source::Pinned::Git(pinned.clone())),
+            name,
+            offline,
+            ipfs_node: &source::IPFSNode::Local,
+        }
     }
 
     #[test]
@@ -906,19 +952,149 @@ mod local_repo_tests {
         let _home_lock = lock_home_dir();
         let name = "forc-pkg-test-git-tag-tip";
         let (_dir, repo, _first, second) = local_repo();
-        let source = Source {
-            repo: repo.clone(),
-            reference: Reference::Tag("v1".to_string()),
-        };
+        let _remove_checkouts = RemoveCheckouts(name, &repo);
 
-        let pinned = pin(1, name, source).unwrap();
+        let pinned = pin(1, name, tag_source(&repo)).unwrap();
         assert_eq!(pinned.commit_hash, second);
 
         let path = fetch(1, name, &pinned).unwrap();
         assert_eq!(fs::read_to_string(path.join(FILE_NAME)).unwrap(), "second");
-        assert!(path.join(".forc_index").exists());
+        assert!(is_complete_checkout(&path));
+        // The fetch leaves no temporary directory next to the checkout.
+        let dirs: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(dirs, [path]);
+    }
 
-        remove_checkouts(name, &repo);
+    #[test]
+    fn old_temporary_repos_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp_repo = dir.path().join("1-name-2");
+        fs::create_dir_all(tmp_repo.join("objects")).unwrap();
+
+        // A repo that is younger than the limit can be in use.
+        remove_tmp_repos_older_than(dir.path(), MAX_TMP_REPO_AGE);
+        assert!(tmp_repo.exists());
+
+        remove_tmp_repos_older_than(dir.path(), std::time::Duration::ZERO);
+        assert!(!tmp_repo.exists());
+        // A directory that does not exist is not an error.
+        remove_tmp_repos_older_than(&dir.path().join("none"), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn local_search_finds_only_the_checkouts_of_the_same_repository() {
+        let _home_lock = lock_home_dir();
+        let name = "forc-pkg-test-git-search";
+        let (_dir, repo, _first, second) = local_repo();
+        let _remove_checkouts = RemoveCheckouts(name, &repo);
+        // A second repository with the same tag name, and a package with the same name.
+        let (_other_dir, other_repo, _other_first, _other_second) = local_repo();
+        let _remove_other_checkouts = RemoveCheckouts(name, &other_repo);
+        // A package whose name starts with the name of the first package.
+        let longer_name = "forc-pkg-test-git-search-helpers";
+        let _remove_longer_checkouts = RemoveCheckouts(longer_name, &other_repo);
+
+        // No checkout: the search gives no result, and no error.
+        assert!(search_source_locally(name, &tag_source(&repo))
+            .unwrap()
+            .is_none());
+
+        let pinned = pin(5, name, tag_source(&repo)).unwrap();
+        let path = fetch(5, name, &pinned).unwrap();
+        let other_pinned = pin(5, longer_name, tag_source(&other_repo)).unwrap();
+        fetch(5, longer_name, &other_pinned).unwrap();
+
+        let found = search_source_locally(name, &tag_source(&repo)).unwrap();
+        assert_eq!(found, Some((path, second)));
+        // The checkouts of the first repository are not checkouts of the second repository.
+        assert!(search_source_locally(name, &tag_source(&other_repo))
+            .unwrap()
+            .is_none());
+        // A branch with the name of the tag is a different reference.
+        let branch_source = Source {
+            repo: repo.clone(),
+            reference: Reference::Branch("v1".to_string()),
+        };
+        assert!(search_source_locally(name, &branch_source)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn fetch_replaces_an_incomplete_checkout() {
+        use source::Fetch;
+        let _home_lock = lock_home_dir();
+        let name = "forc-pkg-test-git-incomplete";
+        let (_dir, repo, _first, second) = local_repo();
+        let _remove_checkouts = RemoveCheckouts(name, &repo);
+        write_pkg_manifest(&repo, name);
+        let pinned = pin(4, name, tag_source(&repo)).unwrap();
+        assert_ne!(pinned.commit_hash, second);
+
+        // The rest of an interrupted checkout: a directory with a part of the files and no
+        // index file, and a temporary directory of a different process.
+        let path = commit_path(name, &repo, &pinned.commit_hash);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("partial.txt"), "partial").unwrap();
+        let stale_tmp_path = path.with_extension("tmp-0");
+        fs::create_dir_all(&stale_tmp_path).unwrap();
+        assert!(!is_complete_checkout(&path));
+        // The local search does not see it as a checkout.
+        assert!(search_source_locally(name, &pinned.source)
+            .unwrap()
+            .is_none());
+
+        // An offline build cannot repair it, and does not use it.
+        let error = pinned
+            .fetch(pin_ctx(name, &pinned, true), &path)
+            .unwrap_err();
+        assert!(error.to_string().contains("in offline mode"), "{error}");
+
+        // An online build replaces it with the complete checkout.
+        let manifest = pinned.fetch(pin_ctx(name, &pinned, false), &path).unwrap();
+        assert_eq!(manifest.project.name, name);
+        assert!(is_complete_checkout(&path));
+        assert!(!path.join("partial.txt").exists());
+        assert!(!stale_tmp_path.exists());
+    }
+
+    /// Add a commit with a package manifest for `name` to the repo, and move the tag `v1` to it.
+    fn write_pkg_manifest(repo_url: &Url, name: &str) {
+        let dir = PathBuf::from(repo_url.to_string().strip_prefix("file://").unwrap());
+        let repo = git2::Repository::open(&dir).unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Forc.toml"),
+            format!(
+                "[project]\nauthors = [\"forc\"]\nentry = \"lib.sw\"\nlicense = \"Apache-2.0\"\n\
+                 name = \"{name}\"\nimplicit-std = false\n"
+            ),
+        )
+        .unwrap();
+        fs::write(dir.join("src/lib.sw"), "library;\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let signature = git2::Signature::now("forc", "forc@example.com").unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        let commit = repo
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "pkg",
+                &tree,
+                &[&parent],
+            )
+            .unwrap();
+        let object = repo.find_object(commit, None).unwrap();
+        repo.tag_lightweight("v1", &object, true).unwrap();
     }
 
     #[test]
@@ -944,6 +1120,7 @@ mod local_repo_tests {
         let _home_lock = lock_home_dir();
         let name = "forc-pkg-test-git-not-tip";
         let (_dir, repo, first, _second) = local_repo();
+        let _remove_checkouts = RemoveCheckouts(name, &repo);
         let pinned = Pinned {
             source: Source {
                 repo: repo.clone(),
@@ -954,7 +1131,5 @@ mod local_repo_tests {
 
         let path = fetch(3, name, &pinned).unwrap();
         assert_eq!(fs::read_to_string(path.join(FILE_NAME)).unwrap(), "first");
-
-        remove_checkouts(name, &repo);
     }
 }
