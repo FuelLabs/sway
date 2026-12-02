@@ -933,31 +933,25 @@ fn unused_patch_warnings(member_manifests: &MemberManifestFiles) -> Vec<String> 
         reason: String,
         members: Vec<String>,
     }
-    /// The patch tables that apply to a package, each with its key.
-    type Patches = Vec<(String, std::collections::BTreeMap<String, Dependency>)>;
-
     let mut warnings: Vec<Warning> = vec![];
     // The members of one workspace get their patches from the manifest of the workspace. Read
-    // that manifest one time for the members in one directory, because the read of a workspace
+    // that manifest one time for the packages in one directory, because the read of a workspace
     // manifest also reads the manifest of each member.
-    let mut patches_of_dir: HashMap<Option<PathBuf>, Patches> = HashMap::new();
+    let mut workspace_of_dir: HashMap<
+        Option<PathBuf>,
+        Option<crate::manifest::WorkspaceManifestFile>,
+    > = HashMap::new();
 
     for manifest in member_manifests.values() {
+        // Most packages have no patch. Do not read the workspace for them.
+        if !manifest.may_have_patches() {
+            continue;
+        }
         let parent_dir = manifest.dir().parent().map(Path::to_path_buf);
-        let patches = match patches_of_dir.entry(parent_dir) {
-            hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            hash_map::Entry::Vacant(entry) => {
-                // Most packages have no patch. Do not read the workspace for them.
-                let patches = match manifest.may_have_patches() {
-                    true => manifest
-                        .resolve_patches()
-                        .map(Iterator::collect)
-                        .unwrap_or_default(),
-                    false => vec![],
-                };
-                entry.insert(patches)
-            }
-        };
+        let nearest_workspace = workspace_of_dir
+            .entry(parent_dir)
+            .or_insert_with(|| manifest.nearest_workspace().ok().flatten());
+        let patches = manifest.patches_in(nearest_workspace.as_ref());
         if patches.is_empty() {
             continue;
         }
@@ -3360,6 +3354,101 @@ mod test {
     }
 
     #[test]
+    fn path_dep_that_is_fetched_first_shares_its_node_with_a_later_git_dep() {
+        let _home_lock = lock_home_dir();
+        // The dependencies of a package are fetched in the order of their names, so `outer` and
+        // its `path` dependency come before the `git` entry of the project for `inner`.
+        let (outer, inner) = ("forc_pkg_test_order_a_outer", "forc_pkg_test_order_b_inner");
+        let (repo, commit) = LocalRepo::new(&[
+            lib("inner", inner, ""),
+            lib(
+                "outer",
+                outer,
+                "forc_pkg_test_order_b_inner = { path = \"../inner\" }",
+            ),
+        ]);
+        let url = &repo.url;
+        let deps = format!(
+            "{inner} = {{ git = \"{url}\", tag = \"v1\" }}\n{outer} = {{ git = \"{url}\", tag = \"v1\" }}"
+        );
+        let (_app_dir, plan) = plan_with_deps(&deps);
+
+        assert_eq!(git_commit_of(&plan, inner), commit);
+        assert_eq!(sources_of(&plan, inner), sources_of(&plan, outer));
+        assert_eq!(plan.graph().edge_count(), 3);
+    }
+
+    #[test]
+    fn path_dep_in_a_git_repo_that_holds_the_standard_library_shares_the_node_of_a_git_dep() {
+        let _home_lock = lock_home_dir();
+        let (inner, outer) = ("forc_pkg_test_fork_inner", "forc_pkg_test_fork_outer");
+        let (repo, commit) = LocalRepo::new(&[
+            lib("inner", inner, ""),
+            lib(
+                "outer",
+                outer,
+                "forc_pkg_test_fork_inner = { path = \"../inner\" }",
+            ),
+        ]);
+        // The repository also holds the standard library, as the Sway repository does. It is a
+        // match for a search for `std` only.
+        write_pkg(
+            &repo.dir.path().join("sway-lib-std"),
+            "std",
+            "",
+            "lib.sw",
+            "library;\n",
+        );
+        let commit_with_std = repo.commit_all();
+        assert_ne!(commit_with_std, commit);
+        let url = &repo.url;
+        let deps = format!(
+            "{inner} = {{ git = \"{url}\", branch = \"master\" }}\n{outer} = {{ git = \"{url}\", branch = \"master\" }}"
+        );
+        let (_app_dir, plan) = plan_with_deps(&deps);
+
+        assert_eq!(git_commit_of(&plan, inner), commit_with_std);
+        assert_eq!(sources_of(&plan, inner), sources_of(&plan, outer));
+    }
+
+    #[test]
+    fn fetch_error_of_std_from_git_names_the_environment_variables() {
+        let pkg = |name: &str| Pkg {
+            name: name.to_string(),
+            source: Source::Git(source::git::Source {
+                repo: source::git::Url::from_str("https://example.com/sway").unwrap(),
+                reference: source::git::Reference::Tag("v1".to_string()),
+            }),
+        };
+        let error = || anyhow!("the cause").context("the fetch failed");
+
+        let message = with_std_source_advice(error(), &pkg("std")).to_string();
+        assert!(
+            message.starts_with(
+                "Failed to get the standard library `std`: the fetch failed: the cause\n"
+            ),
+            "{message}"
+        );
+        for var in ["PATH", "GIT", "GIT_TAG", "GIT_BRANCH"] {
+            assert!(
+                message.contains(&format!("`FORC_IMPLICIT_STD_{var}`")),
+                "{message}"
+            );
+        }
+
+        // The error of a different package, and of a `std` from a different kind of source,
+        // stays as it is.
+        let message = with_std_source_advice(error(), &pkg("other")).to_string();
+        assert_eq!(message, "the fetch failed");
+        let path_std = Pkg {
+            name: "std".to_string(),
+            source: Source::Path(PathBuf::from("/std")),
+        };
+        let message = with_std_source_advice(error(), &path_std).to_string();
+        assert_eq!(message, "the fetch failed");
+    }
+
+    #[test]
     fn path_dep_with_an_ambiguous_name_stays_a_path_dep() {
         let _home_lock = lock_home_dir();
         let (inner, outer) = ("forc_pkg_test_dup_inner", "forc_pkg_test_dup_outer");
@@ -3566,6 +3655,10 @@ mod test {
 
     const STD_REGISTRY_PATCH: &str = "[patch.'forc.pub']\nstd = { path = \"../std\" }";
 
+    /// A `std` dependency from the repository of the implicit `std`. The tests declare it, so
+    /// that the environment variables for the implicit `std` do not change their result.
+    const GIT_STD: &str = "std = { git = \"https://github.com/fuellabs/sway\", tag = \"v0.0.0\" }";
+
     /// Returns `true` if the implicit `std` of this test run is the default one.
     fn implicit_std_is_default() -> bool {
         ["PATH", "GIT", "GIT_TAG", "GIT_BRANCH"]
@@ -3575,19 +3668,22 @@ mod test {
 
     #[test]
     fn std_registry_patch_gives_a_warning_when_std_is_not_from_the_registry() {
-        // The implicit `std` comes from a git source, so the patch has no effect.
-        let (_dir, manifests) = manifests_with_patch("", STD_REGISTRY_PATCH);
+        // The `std` comes from a git source, so the patch has no effect.
+        let (_dir, manifests) = manifests_with_patch(GIT_STD, STD_REGISTRY_PATCH);
         let warnings = unused_patch_warnings(&manifests);
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(
-            warnings[0].starts_with("The patch of `std` in `[patch.'forc.pub']` has no effect,"),
-            "{warnings:?}"
+        assert_eq!(
+            warnings,
+            [
+                "The patch of `std` in `[patch.'forc.pub']` has no effect, because `std` does \
+                 not come from the registry. To patch it, use \
+                 `[patch.'https://github.com/fuellabs/sway']`."
+            ]
         );
+
+        // The same holds for the implicit `std`.
         if implicit_std_is_default() {
-            assert!(
-                warnings[0].contains("use `[patch.'https://github.com/fuellabs/sway']`"),
-                "{warnings:?}"
-            );
+            let (_dir, manifests) = manifests_with_patch("", STD_REGISTRY_PATCH);
+            assert_eq!(unused_patch_warnings(&manifests), warnings);
         }
 
         // A `std` that the manifest takes from the registry is patched, so there is no warning.
@@ -3595,7 +3691,7 @@ mod test {
         assert!(unused_patch_warnings(&manifests).is_empty());
 
         // A manifest without a patch gives no warning.
-        let (_dir, manifests) = manifests_with_patch("", "");
+        let (_dir, manifests) = manifests_with_patch(GIT_STD, "");
         assert!(unused_patch_warnings(&manifests).is_empty());
     }
 
@@ -3612,8 +3708,8 @@ mod test {
             fs::write(member_dir.join("Forc.toml"), manifest).unwrap();
             fs::write(member_dir.join("src/lib.sw"), "library;\n").unwrap();
         };
-        write_member("from_git_one", "");
-        write_member("from_git_two", "");
+        write_member("from_git_one", GIT_STD);
+        write_member("from_git_two", GIT_STD);
         write_member("from_registry", "std = \"0.70.1\"");
         let workspace = |members: &str| {
             let manifest = format!("[workspace]\nmembers = [{members}]\n\n{STD_REGISTRY_PATCH}\n");
@@ -3679,18 +3775,15 @@ mod test {
             assert!(unused_patch_warnings(&manifests).is_empty(), "{key}");
         }
 
-        // The usual case: the repository of the implicit `std` with the letter case of its
-        // organization name.
-        if implicit_std_is_default() {
-            let patch = "[patch.'https://github.com/FuelLabs/sway']\nstd = { path = \"../std\" }";
-            let (_dir, manifests) = manifests_with_patch("", patch);
-            let warnings = unused_patch_warnings(&manifests);
-            assert_eq!(warnings.len(), 1, "{warnings:?}");
-            assert!(
-                warnings[0].ends_with("Use `[patch.'https://github.com/fuellabs/sway']`."),
-                "{warnings:?}"
-            );
-        }
+        // The usual case: the repository of `std` with the letter case of its organization name.
+        let patch = "[patch.'https://github.com/FuelLabs/sway']\nstd = { path = \"../std\" }";
+        let (_dir, manifests) = manifests_with_patch(GIT_STD, patch);
+        let warnings = unused_patch_warnings(&manifests);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].ends_with("Use `[patch.'https://github.com/fuellabs/sway']`."),
+            "{warnings:?}"
+        );
     }
 
     #[test]

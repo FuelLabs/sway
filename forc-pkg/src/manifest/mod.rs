@@ -421,7 +421,7 @@ impl PackageManifestFile {
     /// If this package is a member of a workspace, patches are fetched from
     /// the workspace manifest file, ignoring any patch defined in the package
     /// manifest file, even if a patch section is not defined in the namespace.
-    pub(crate) fn resolve_patches(&self) -> Result<impl Iterator<Item = (String, PatchMap)>> {
+    fn resolve_patches(&self) -> Result<impl Iterator<Item = (String, PatchMap)>> {
         if let Some(workspace) = self.workspace().ok().flatten() {
             // If workspace is defined, passing a local patch is a warning, but the global patch is used
             if self.patch.is_some() {
@@ -446,7 +446,7 @@ impl PackageManifestFile {
     /// `Forc.toml` in a directory above it has one.
     ///
     /// This check reads no member manifest of a workspace, so it costs much less than
-    /// [Self::resolve_patches], which gives the patches that apply.
+    /// [Self::nearest_workspace], which [Self::patches_in] needs to give the patches that apply.
     pub(crate) fn may_have_patches(&self) -> bool {
         let has_patch_table = |dir: &Path| {
             std::fs::read_to_string(dir.join(constants::MANIFEST_FILE_NAME))
@@ -535,28 +535,55 @@ impl PackageManifestFile {
 
     /// Returns the workspace manifest file if this `PackageManifestFile` is one of the members.
     pub fn workspace(&self) -> Result<Option<WorkspaceManifestFile>> {
+        match self.nearest_workspace()? {
+            Some(ws_manifest) if ws_manifest.is_member_path(self.dir())? => Ok(Some(ws_manifest)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Returns the nearest workspace manifest file in the directories above this package.
+    ///
+    /// This package is not always a member of that workspace, see [Self::workspace]. Each package
+    /// in the same parent directory gets the same result, so a caller can read the workspace, and
+    /// with it the manifest of each member, one time for them.
+    pub(crate) fn nearest_workspace(&self) -> Result<Option<WorkspaceManifestFile>> {
         let parent_dir = match self.dir().parent() {
             None => return Ok(None),
             Some(dir) => dir,
         };
-        let ws_manifest = match WorkspaceManifestFile::from_dir(parent_dir) {
-            Ok(manifest) => manifest,
+        match WorkspaceManifestFile::from_dir(parent_dir) {
+            Ok(manifest) => Ok(Some(manifest)),
             Err(e) => {
                 // Check if the error is missing workspace manifest file. Do not return that error if that
                 // is the case as we do not want to return error if this is a single project
                 // without a workspace.
                 if e.to_string().contains("could not find") {
-                    return Ok(None);
+                    Ok(None)
                 } else {
-                    return Err(e);
+                    Err(e)
                 }
             }
-        };
-        if ws_manifest.is_member_path(self.dir())? {
-            Ok(Some(ws_manifest))
-        } else {
-            Ok(None)
         }
+    }
+
+    /// The patch tables that apply to this package, each with its key: the tables of the
+    /// workspace if this package is a member of `nearest_workspace`, and the tables of this
+    /// manifest if it is not.
+    ///
+    /// `nearest_workspace` must be the result of [Self::nearest_workspace] for this package. The
+    /// result is the same as that of [Self::resolve_patches], without a second read of the
+    /// workspace.
+    pub(crate) fn patches_in(
+        &self,
+        nearest_workspace: Option<&WorkspaceManifestFile>,
+    ) -> Vec<(String, PatchMap)> {
+        let workspace = nearest_workspace
+            .filter(|workspace| workspace.is_member_path(self.dir()).unwrap_or(false));
+        let patches = match workspace {
+            Some(workspace) => workspace.patch.as_ref(),
+            None => self.patch.as_ref(),
+        };
+        patches.cloned().unwrap_or_default().into_iter().collect()
     }
 
     /// Returns an immutable reference to the project name that this manifest file describes.
@@ -1206,11 +1233,11 @@ fn is_manifest_of_pkg(path: &Path, pkg_name: &str) -> bool {
     // If the package is STD, make sure it is coming from correct folder.
     // That is either sway-lib-std, by fetching the sway repo (for std added as git dependency)
     // or from registry folder (for std added as a registry dependency).
-    let is_name_match = (name == pkg_name && pkg_name != STD)
-        || (name == STD
-            && path.components().any(|comp| {
-                comp.as_os_str() == SWAY_STD_FOLDER || comp.as_os_str() == REG_DIR_NAME
-            }));
+    let is_in_std_folder = || {
+        path.components()
+            .any(|comp| comp.as_os_str() == SWAY_STD_FOLDER || comp.as_os_str() == REG_DIR_NAME)
+    };
+    let is_name_match = name == pkg_name && (pkg_name != STD || is_in_std_folder());
     // The full parse makes sure that the manifest is valid. It also prints the warnings of the
     // manifest, so only a manifest with the correct name gets it. A repository can hold many
     // manifests that the search does not look for.
@@ -1912,6 +1939,16 @@ mod tests {
         ));
         // No package has the name.
         assert!(!is_only_match_within(&root, "three", &root.join("one")));
+
+        // The standard library in its folder is a match for its own name only.
+        write_pkg(&root.join("sway-lib-std"), "std");
+        write_pkg(&root.join("other/std"), "std");
+        assert!(is_only_match_within(&root, "one", &root.join("one")));
+        assert_eq!(find_within(&root, "three"), None);
+        assert_eq!(
+            find_within(&root, "std"),
+            Some(root.join("sway-lib-std/Forc.toml"))
+        );
     }
 
     #[test]
@@ -2044,5 +2081,26 @@ mod tests {
         std::fs::write(root.path().join("ws/Forc.toml"), workspace).unwrap();
         let three = PackageManifestFile::from_dir(root.path().join("ws/three")).unwrap();
         assert!(three.may_have_patches());
+
+        // A member gets the patches of its workspace. A package in the same directory that is
+        // not a member gets the patches of its own manifest.
+        let own_patch = "\n[patch.'https://example.com/own']\ndep = { path = \"../dep\" }\n";
+        write_pkg(&root.path().join("ws/four"), own_patch);
+        let four = PackageManifestFile::from_dir(root.path().join("ws/four")).unwrap();
+        let keys = |manifest: &PackageManifestFile| -> Vec<String> {
+            let nearest_workspace = manifest.nearest_workspace().unwrap();
+            assert!(nearest_workspace.is_some());
+            let patches = manifest.patches_in(nearest_workspace.as_ref());
+            patches.into_iter().map(|(key, _)| key).collect()
+        };
+        assert_eq!(keys(&three), ["https://example.com/repo"]);
+        assert_eq!(keys(&four), ["https://example.com/own"]);
+        let resolved: Vec<_> = four
+            .resolve_patches()
+            .unwrap()
+            .map(|(key, _)| key)
+            .collect();
+        assert_eq!(resolved, keys(&four));
+        assert_eq!(one.patches_in(None), vec![]);
     }
 }

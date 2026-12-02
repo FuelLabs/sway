@@ -78,11 +78,11 @@ A Git dependency takes the URL of the repository and, optionally, one reference:
 custom_lib = { git = "https://github.com/FuelLabs/custom_lib", tag = "v1.0.0" }
 ```
 
-Forc finds the package by its name in the repository, so the package does not need to be at the root of the repository. For a `tag` or a `rev`, Forc fetches the source one time and then uses its local copy. For a branch, Forc looks for new commits in each build that is not offline. If the Git configuration or the environment gives a proxy, Forc uses it for the fetch.
+Forc finds the package by its name in the repository, so the package does not need to be at the root of the repository. For a `tag` or a `rev`, Forc fetches the source one time and then uses its local copy. For a branch, Forc looks for new commits in each build that is not offline. For a repository with an `http` or `https` URL, Forc uses the HTTP proxy of the Git configuration or of the environment, if there is one.
 
 #### The Standard Library
 
-The standard library is a Git dependency. For a package that does not declare `std`, Forc adds a dependency on the Sway repository at the tag of the `forc` version. For `forc` 0.72.1, this is:
+The standard library is a Git dependency. For a package that does not declare `std`, Forc adds a dependency on the Sway repository at the tag of the `forc` version. A nightly build of `forc` uses the commit of that build in place of the tag. For `forc` 0.72.1, this is:
 
 ```toml
 [dependencies]
@@ -132,12 +132,12 @@ inner = { git = "https://github.com/FuelLabs/custom_libs", tag = "v1.0.0" }
 outer = { git = "https://github.com/FuelLabs/custom_libs", tag = "v1.0.0" }
 ```
 
-The project gets a second copy of `inner` for its own entry in these cases:
+Forc does not combine the two, and the project has two entries for `inner`, in these cases:
 
-* The two entries have different references, or give different commits.
+* The two entries of the project have different references, or give different commits.
 * More than one package in the repository has the name `inner`.
 
-In each case, `outer` uses the `inner` of its own commit, at the given path. Contract dependencies are not combined: a contract that `outer` uses by `path` stays a separate copy.
+In each case, `outer` uses the `inner` of its own commit. Contract dependencies are not combined: a contract that `outer` uses by `path` stays a separate entry.
 
 ## Removing Dependencies
 

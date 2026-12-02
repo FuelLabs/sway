@@ -390,9 +390,52 @@ fn tmp_git_repo_dir(fetch_id: u64, name: &str, repo: &Url) -> PathBuf {
     git_checkouts_directory().join("tmp").join(repo_dir_name)
 }
 
-/// The age after which a temporary repo is the rest of an interrupted fetch. A fetch that is in
-/// progress is much younger.
-const MAX_TMP_REPO_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+/// The proxy options for a fetch.
+///
+/// libgit2 can find the proxy in the git configuration (`http.proxy`) or in the environment, but
+/// it can use an HTTP proxy only. With a proxy of a different kind, for example SOCKS, the fetch
+/// gets no proxy options and connects directly.
+fn proxy_options<'a>(config: &git2::Config) -> git2::ProxyOptions<'a> {
+    let env_proxies = ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"]
+        .into_iter()
+        .filter_map(|var| std::env::var(var).ok());
+    let proxies = env_proxies.chain(config.get_string("http.proxy").ok());
+    let mut proxy_opts = git2::ProxyOptions::new();
+    if are_http_proxies(proxies) {
+        proxy_opts.auto();
+    }
+    proxy_opts
+}
+
+/// libgit2 reads a proxy value without a scheme as the address of an HTTP proxy.
+const NO_SCHEME_IS_HTTP_PROXY: bool = true;
+
+/// Returns `true` if each of the given proxy URLs is the URL of an HTTP proxy.
+fn are_http_proxies(proxies: impl IntoIterator<Item = String>) -> bool {
+    proxies
+        .into_iter()
+        .filter(|proxy| !proxy.trim().is_empty())
+        .all(|proxy| match proxy.trim().split_once("://") {
+            Some((scheme, _)) => ["http", "https"]
+                .iter()
+                .any(|http| scheme.eq_ignore_ascii_case(http)),
+            None => NO_SCHEME_IS_HTTP_PROXY,
+        })
+}
+
+/// The age after which a temporary directory is the rest of an interrupted fetch. A fetch that is
+/// in progress is much younger.
+const MAX_TMP_DIR_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Returns `true` if the directory entry has had no change for at least `age`.
+fn is_older_than(entry: &fs::DirEntry, age: std::time::Duration) -> bool {
+    entry
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|elapsed| elapsed >= age)
+}
 
 /// Remove each directory in `tmp_dir` that has had no change for at least `age`.
 fn remove_tmp_repos_older_than(tmp_dir: &Path, age: std::time::Duration) {
@@ -400,13 +443,7 @@ fn remove_tmp_repos_older_than(tmp_dir: &Path, age: std::time::Duration) {
         return;
     };
     for entry in entries.flatten() {
-        let is_old = entry
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|elapsed| elapsed >= age);
-        if is_old {
+        if is_older_than(&entry, age) {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
@@ -479,7 +516,7 @@ where
     // An interrupted fetch cannot remove its temporary repo. Remove the ones that are too old to
     // be in use.
     if let Some(tmp_dir) = repo_dir.parent() {
-        remove_tmp_repos_older_than(tmp_dir, MAX_TMP_REPO_AGE);
+        remove_tmp_repos_older_than(tmp_dir, MAX_TMP_DIR_AGE);
     }
 
     // Add a guard to ensure cleanup happens if we got out of scope whether by
@@ -489,6 +526,7 @@ where
     });
 
     let config = git2::Config::open_default().unwrap();
+    let proxy_opts = proxy_options(&config);
 
     // Init auth manager
     let mut auth_handler = auth::AuthHandler::default_with_config(config);
@@ -509,9 +547,6 @@ where
     // Fetch the refspecs.
     let mut fetch_opts = git2::FetchOptions::new();
     fetch_opts.remote_callbacks(callback);
-    // Use the proxy of the git configuration or of the environment, if there is one.
-    let mut proxy_opts = git2::ProxyOptions::new();
-    proxy_opts.auto();
     fetch_opts.proxy_options(proxy_opts);
 
     if tags {
@@ -521,12 +556,14 @@ where
         fetch_opts.depth(1);
     }
     let repo_url_string = source.repo.to_string();
+    // Keep the cause in the text, because a caller can print only the outermost message.
     repo.remote_anonymous(&repo_url_string)?
         .fetch(&refspecs, Some(&mut fetch_opts), None)
-        .with_context(|| {
-            format!(
-                "failed to fetch `{}`. Check your connection or run in `--offline` mode",
-                &repo_url_string
+        .map_err(|e| {
+            anyhow!(
+                "failed to fetch `{}`: {}. Check your connection or run in `--offline` mode",
+                &repo_url_string,
+                e
             )
         })?;
 
@@ -608,7 +645,8 @@ fn tmp_checkout_path(path: &Path) -> PathBuf {
 const TMP_CHECKOUT_EXTENSION_PREFIX: &str = "tmp-";
 
 /// Remove the temporary directories that interrupted fetches or copies of the checkout at `path`
-/// left behind.
+/// left behind. Also remove the temporary directories for the other commits of the package that
+/// are too old to be in use.
 ///
 /// NOTE: This function assumes that the caller has the write lock of the checkout path, so that no
 /// other process prepares this checkout at the same time.
@@ -617,12 +655,17 @@ fn remove_stale_tmp_checkouts(path: &Path) {
     else {
         return;
     };
-    let prefix = format!("{name}.{TMP_CHECKOUT_EXTENSION_PREFIX}");
+    let tmp_marker = format!(".{TMP_CHECKOUT_EXTENSION_PREFIX}");
+    let prefix = format!("{name}{tmp_marker}");
     let Ok(entries) = fs::read_dir(parent) else {
         return;
     };
     for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+        let entry_name = entry.file_name();
+        let entry_name = entry_name.to_string_lossy();
+        let is_stale = entry_name.starts_with(&prefix)
+            || (entry_name.contains(&tmp_marker) && is_older_than(&entry, MAX_TMP_DIR_AGE));
+        if is_stale {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
@@ -705,13 +748,26 @@ pub fn fetch(fetch_id: u64, name: &str, pinned: &Pinned) -> Result<PathBuf> {
     // The pinned commit is usually the tip of the reference, so fetch only the tip first. If the
     // reference has moved since it was pinned, the tip does not hold the pinned commit and we
     // fetch the full history instead.
-    if is_single_tip(&pinned.source.reference)
-        && checkout_pinned(fetch_id, name, pinned, &path, true).is_ok()
-    {
-        return Ok(path);
+    if is_single_tip(&pinned.source.reference) {
+        match checkout_pinned(fetch_id, name, pinned, &path, true) {
+            Ok(()) => return Ok(path),
+            // The fetch gave the commit, so the full history cannot give a different result.
+            Err(CheckoutError::Checkout(error)) => return Err(error),
+            Err(CheckoutError::Fetch(_)) => {}
+        }
     }
-    checkout_pinned(fetch_id, name, pinned, &path, false)?;
-    Ok(path)
+    match checkout_pinned(fetch_id, name, pinned, &path, false) {
+        Ok(()) => Ok(path),
+        Err(CheckoutError::Fetch(error) | CheckoutError::Checkout(error)) => Err(error),
+    }
+}
+
+/// The step in which [checkout_pinned] failed.
+enum CheckoutError {
+    /// The fetch failed, or it did not give the pinned commit.
+    Fetch(anyhow::Error),
+    /// The repo holds the pinned commit, and the checkout to the local directory failed.
+    Checkout(anyhow::Error),
 }
 
 /// Fetch the pinned source into a temporary repo and checkout the pinned commit to `path`.
@@ -721,12 +777,14 @@ fn checkout_pinned(
     pinned: &Pinned,
     path: &Path,
     shallow: bool,
-) -> Result<()> {
+) -> std::result::Result<(), CheckoutError> {
+    let has_commit = std::cell::Cell::new(false);
     // Checkout the pinned hash to the path.
     with_tmp_git_repo(fetch_id, name, &pinned.source, shallow, |repo| {
         // Change HEAD to point to the pinned commit.
         let id = git2::Oid::from_str(&pinned.commit_hash)?;
         repo.find_commit(id)?;
+        has_commit.set(true);
         repo.set_head_detached(id)?;
 
         // Check out to a temporary directory first, so that an interrupted checkout is never
@@ -762,6 +820,15 @@ fn checkout_pinned(
             serde_json::to_string(&source_index)?,
         )?;
         publish_checkout(&tmp_path, path)
+    })
+    .map_err(|error| match has_commit.get() {
+        true => CheckoutError::Checkout(anyhow!(
+            "failed to check out {} to {}: {:#}",
+            pinned,
+            path.display(),
+            error
+        )),
+        false => CheckoutError::Fetch(error),
     })
 }
 
@@ -884,9 +951,15 @@ mod local_repo_tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = git2::Repository::init(dir.path()).unwrap();
         repo.set_head("refs/heads/master").unwrap();
-        let signature = git2::Signature::now("forc", "forc@example.com").unwrap();
+        // The second commit is one minute newer than the first one.
+        let now = git2::Signature::now("forc", "forc@example.com")
+            .unwrap()
+            .when();
 
         let commit = |content: &str, parents: &[&git2::Commit]| {
+            let seconds = now.seconds() + 60 * parents.len() as i64;
+            let time = git2::Time::new(seconds, now.offset_minutes());
+            let signature = git2::Signature::new("forc", "forc@example.com", &time).unwrap();
             fs::write(dir.path().join(FILE_NAME), content).unwrap();
             let mut index = repo.index().unwrap();
             index.add_path(Path::new(FILE_NAME)).unwrap();
@@ -975,13 +1048,92 @@ mod local_repo_tests {
         fs::create_dir_all(tmp_repo.join("objects")).unwrap();
 
         // A repo that is younger than the limit can be in use.
-        remove_tmp_repos_older_than(dir.path(), MAX_TMP_REPO_AGE);
+        remove_tmp_repos_older_than(dir.path(), MAX_TMP_DIR_AGE);
         assert!(tmp_repo.exists());
 
         remove_tmp_repos_older_than(dir.path(), std::time::Duration::ZERO);
         assert!(!tmp_repo.exists());
         // A directory that does not exist is not an error.
         remove_tmp_repos_older_than(&dir.path().join("none"), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn proxy_options_are_for_http_proxies_only() {
+        let proxies = |urls: &[&str]| urls.iter().map(|url| url.to_string()).collect::<Vec<_>>();
+        assert!(are_http_proxies(proxies(&[])));
+        assert!(are_http_proxies(proxies(&["", " "])));
+        assert!(are_http_proxies(proxies(&[
+            "http://proxy.example.com:8080",
+            "HTTPS://user@proxy.example.com",
+        ])));
+        assert!(!are_http_proxies(proxies(&["socks5://127.0.0.1:1080"])));
+        assert!(!are_http_proxies(proxies(&[
+            "http://proxy.example.com:8080",
+            "socks5h://127.0.0.1:1080",
+        ])));
+    }
+
+    #[test]
+    fn local_search_gives_the_newest_checkout_of_a_branch() {
+        let _home_lock = lock_home_dir();
+        let name = "forc-pkg-test-git-newest";
+        let (_dir, repo, first, second) = local_repo();
+        let _remove_checkouts = RemoveCheckouts(name, &repo);
+        let source = Source {
+            repo: repo.clone(),
+            reference: Reference::Branch("master".to_string()),
+        };
+        // Fetch the newest commit first, so that the order of the fetches is not the answer.
+        for commit_hash in [&second, &first] {
+            let pinned = Pinned {
+                source: source.clone(),
+                commit_hash: commit_hash.clone(),
+            };
+            fetch(6, name, &pinned).unwrap();
+        }
+
+        let (path, commit_hash) = search_source_locally(name, &source).unwrap().unwrap();
+        assert_eq!(commit_hash, second);
+        assert_eq!(path, commit_path(name, &repo, &second));
+    }
+
+    #[test]
+    fn checkout_error_names_the_directory_and_does_not_start_a_second_fetch() {
+        let _home_lock = lock_home_dir();
+        let name = "forc-pkg-test-git-checkout-error";
+        let (_dir, repo, _first, second) = local_repo();
+        let _remove_checkouts = RemoveCheckouts(name, &repo);
+        let pinned = Pinned {
+            source: tag_source(&repo),
+            commit_hash: second,
+        };
+        // A file where the directory of the package must be: the fetch gives the commit, and the
+        // checkout cannot make its directory.
+        let path = commit_path(name, &repo, &pinned.commit_hash);
+        let package_dir = path.parent().unwrap();
+        fs::create_dir_all(package_dir.parent().unwrap()).unwrap();
+        fs::write(package_dir, "not a directory").unwrap();
+
+        let Err(CheckoutError::Checkout(error)) = checkout_pinned(7, name, &pinned, &path, false)
+        else {
+            panic!("expected an error of the checkout step");
+        };
+        let message = error.to_string();
+        assert!(message.contains("failed to check out"), "{message}");
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(fetch(7, name, &pinned).is_err());
+
+        // A commit that the remote does not have is an error of the fetch step.
+        fs::remove_file(package_dir).unwrap();
+        let missing = Pinned {
+            source: tag_source(&repo),
+            commit_hash: "0".repeat(40),
+        };
+        let missing_path = commit_path(name, &repo, &missing.commit_hash);
+        assert!(matches!(
+            checkout_pinned(7, name, &missing, &missing_path, false),
+            Err(CheckoutError::Fetch(_))
+        ));
     }
 
     #[test]

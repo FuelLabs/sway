@@ -260,7 +260,7 @@ name = "wallet_contract"
 [dependencies]
 foo = { git = "https://github.com/foo/foo", branch = "master" }
 
-[patch.'https://github.com/foo']
+[patch.'https://github.com/foo/foo']
 foo = { git = "https://github.com/foo/foo", branch = "test" }
 ```
 
