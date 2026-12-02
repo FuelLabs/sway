@@ -390,37 +390,56 @@ fn tmp_git_repo_dir(fetch_id: u64, name: &str, repo: &Url) -> PathBuf {
     git_checkouts_directory().join("tmp").join(repo_dir_name)
 }
 
-/// The proxy options for a fetch.
+/// The proxy options for a fetch from the repository at `repo_url`.
 ///
 /// libgit2 can find the proxy in the git configuration (`http.proxy`) or in the environment, but
-/// it can use an HTTP proxy only. With a proxy of a different kind, for example SOCKS, the fetch
-/// gets no proxy options and connects directly.
-fn proxy_options<'a>(config: &git2::Config) -> git2::ProxyOptions<'a> {
-    let env_proxies = ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"]
-        .into_iter()
-        .filter_map(|var| std::env::var(var).ok());
-    let proxies = env_proxies.chain(config.get_string("http.proxy").ok());
+/// it can use an HTTP proxy only. If the proxy for this repository is of a different kind, for
+/// example SOCKS, the fetch gets no proxy options and connects directly.
+fn proxy_options<'a>(config: &git2::Config, repo_url: &str) -> git2::ProxyOptions<'a> {
+    let proxy = proxy_for(repo_url, config.get_string("http.proxy").ok(), |var| {
+        std::env::var(var).ok()
+    });
     let mut proxy_opts = git2::ProxyOptions::new();
-    if are_http_proxies(proxies) {
+    if proxy.is_none_or(|proxy| is_http_proxy(&proxy)) {
         proxy_opts.auto();
     }
     proxy_opts
 }
 
-/// libgit2 reads a proxy value without a scheme as the address of an HTTP proxy.
-const NO_SCHEME_IS_HTTP_PROXY: bool = true;
+/// The proxy that a fetch from `repo_url` uses, if there is one.
+///
+/// The proxy of the git configuration comes before the environment. In the environment, the
+/// variable depends on the scheme of the repository URL: a proxy for `http` URLs has no effect on
+/// a fetch from an `https` URL.
+fn proxy_for(
+    repo_url: &str,
+    config_proxy: Option<String>,
+    env_var: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let scheme = repo_url.split_once("://").map(|(scheme, _)| scheme);
+    let env_vars: &[&str] = match scheme {
+        Some(scheme) if scheme.eq_ignore_ascii_case("https") => &["https_proxy", "HTTPS_PROXY"],
+        Some(scheme) if scheme.eq_ignore_ascii_case("http") => &["http_proxy", "HTTP_PROXY"],
+        // A fetch from a different kind of URL, for example a local path, uses no HTTP proxy.
+        _ => return None,
+    };
+    let non_empty = |proxy: String| (!proxy.trim().is_empty()).then_some(proxy);
+    config_proxy.and_then(non_empty).or_else(|| {
+        env_vars
+            .iter()
+            .find_map(|var| env_var(var).and_then(non_empty))
+    })
+}
 
-/// Returns `true` if each of the given proxy URLs is the URL of an HTTP proxy.
-fn are_http_proxies(proxies: impl IntoIterator<Item = String>) -> bool {
-    proxies
-        .into_iter()
-        .filter(|proxy| !proxy.trim().is_empty())
-        .all(|proxy| match proxy.trim().split_once("://") {
-            Some((scheme, _)) => ["http", "https"]
-                .iter()
-                .any(|http| scheme.eq_ignore_ascii_case(http)),
-            None => NO_SCHEME_IS_HTTP_PROXY,
-        })
+/// Returns `true` if the given proxy URL is the URL of an HTTP proxy. libgit2 reads a value
+/// without a scheme as the address of an HTTP proxy.
+fn is_http_proxy(proxy: &str) -> bool {
+    match proxy.trim().split_once("://") {
+        Some((scheme, _)) => ["http", "https"]
+            .iter()
+            .any(|http| scheme.eq_ignore_ascii_case(http)),
+        None => true,
+    }
 }
 
 /// The age after which a temporary directory is the rest of an interrupted fetch. A fetch that is
@@ -526,7 +545,7 @@ where
     });
 
     let config = git2::Config::open_default().unwrap();
-    let proxy_opts = proxy_options(&config);
+    let proxy_opts = proxy_options(&config, &source.repo.to_string());
 
     // Init auth manager
     let mut auth_handler = auth::AuthHandler::default_with_config(config);
@@ -1058,19 +1077,57 @@ mod local_repo_tests {
     }
 
     #[test]
-    fn proxy_options_are_for_http_proxies_only() {
-        let proxies = |urls: &[&str]| urls.iter().map(|url| url.to_string()).collect::<Vec<_>>();
-        assert!(are_http_proxies(proxies(&[])));
-        assert!(are_http_proxies(proxies(&["", " "])));
-        assert!(are_http_proxies(proxies(&[
-            "http://proxy.example.com:8080",
-            "HTTPS://user@proxy.example.com",
-        ])));
-        assert!(!are_http_proxies(proxies(&["socks5://127.0.0.1:1080"])));
-        assert!(!are_http_proxies(proxies(&[
-            "http://proxy.example.com:8080",
-            "socks5h://127.0.0.1:1080",
-        ])));
+    fn proxy_of_a_fetch_depends_on_the_scheme_of_the_repository() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |var: &str| {
+                let value = pairs.iter().find(|(name, _)| *name == var);
+                value.map(|(_, value)| value.to_string())
+            }
+        };
+        let https_repo = "https://github.com/fuellabs/sway";
+        let socks = "socks5://127.0.0.1:1080";
+        let http = "http://proxy.example.com:8080";
+
+        // The variable for `http` URLs has no effect on a fetch from an `https` URL.
+        let vars = env(&[
+            ("https_proxy", "http://proxy.example.com:8080"),
+            ("http_proxy", "socks5://127.0.0.1:1080"),
+        ]);
+        assert_eq!(proxy_for(https_repo, None, vars).as_deref(), Some(http));
+        assert_eq!(
+            proxy_for("http://example.com/repo", None, vars).as_deref(),
+            Some(socks)
+        );
+        // The upper-case name is used when the lower-case name is not set or is empty.
+        let vars = env(&[
+            ("https_proxy", " "),
+            ("HTTPS_PROXY", "socks5://127.0.0.1:1080"),
+        ]);
+        assert_eq!(proxy_for(https_repo, None, vars).as_deref(), Some(socks));
+        // The git configuration comes first, and an empty value there is no value.
+        let vars = env(&[("https_proxy", "socks5://127.0.0.1:1080")]);
+        let config = |value: &str| Some(value.to_string());
+        assert_eq!(
+            proxy_for(https_repo, config(http), vars).as_deref(),
+            Some(http)
+        );
+        assert_eq!(
+            proxy_for(https_repo, config(""), vars).as_deref(),
+            Some(socks)
+        );
+        // No proxy is set, or the URL is not an HTTP URL.
+        assert_eq!(proxy_for(https_repo, None, env(&[])), None);
+        assert_eq!(proxy_for("file:///tmp/repo", config(http), vars), None);
+        assert_eq!(
+            proxy_for("git@github.com:fuellabs/sway.git", None, vars),
+            None
+        );
+
+        assert!(is_http_proxy(http));
+        assert!(is_http_proxy("HTTPS://user@proxy.example.com"));
+        assert!(is_http_proxy("proxy.example.com:8080"));
+        assert!(!is_http_proxy(socks));
+        assert!(!is_http_proxy("socks5h://127.0.0.1:1080"));
     }
 
     #[test]

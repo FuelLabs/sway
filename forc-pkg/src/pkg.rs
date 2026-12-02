@@ -1659,6 +1659,13 @@ fn fetch_deps(
                 .map(|(n, d)| (n.clone(), d.clone(), DepKind::Library)),
         )
         .collect();
+    // The count of the declarations of each package in this manifest. A manifest can declare one
+    // package more than one time, with different dependency names.
+    let mut declarations: HashMap<String, usize> = HashMap::new();
+    for (dep_name, dep, _) in &deps {
+        let name = dep.package().unwrap_or(dep_name).to_string();
+        *declarations.entry(name).or_default() += 1;
+    }
     for (dep_name, dep, dep_kind) in deps {
         let name = dep.package().unwrap_or(&dep_name);
         let parent_manifest = &manifest_map[&parent_id];
@@ -1669,18 +1676,25 @@ fn fetch_deps(
         // at a commit that is not the commit of the parent: the reference moved between two pins,
         // or an offline build found an older checkout. The dependency then stays a `path`
         // dependency, so that the parent builds with the package of its own commit.
-        let git_pin = git_pin_of_path_dep(&graph[node], name, &source, &dep_kind).filter(|pin| {
-            let pkg = Pkg {
-                name: name.to_string(),
-                source: Source::Git(pin.source.clone()),
-            };
-            fetched
-                .get(&pkg)
-                .is_none_or(|&existing| match &graph[existing].source {
-                    source::Pinned::Git(git) => git.commit_hash == pin.commit_hash,
-                    _ => false,
-                })
-        });
+        //
+        // A package that this manifest declares more than one time also keeps its `path` source.
+        // A node has one edge from a parent, and an edge has one name, so each declaration needs
+        // its own node to keep its dependency name.
+        let is_only_declaration = declarations.get(name) == Some(&1);
+        let git_pin = git_pin_of_path_dep(&graph[node], name, &source, &dep_kind)
+            .filter(|_| is_only_declaration)
+            .filter(|pin| {
+                let pkg = Pkg {
+                    name: name.to_string(),
+                    source: Source::Git(pin.source.clone()),
+                };
+                fetched
+                    .get(&pkg)
+                    .is_none_or(|&existing| match &graph[existing].source {
+                        source::Pinned::Git(git) => git.commit_hash == pin.commit_hash,
+                        _ => false,
+                    })
+            });
         let source = match &git_pin {
             Some(pinned) => Source::Git(pinned.source.clone()),
             None => source,
@@ -3446,6 +3460,59 @@ mod test {
         };
         let message = with_std_source_advice(error(), &path_std).to_string();
         assert_eq!(message, "the fetch failed");
+    }
+
+    #[test]
+    fn package_with_two_declarations_in_one_manifest_keeps_the_two_dependency_names() {
+        let _home_lock = lock_home_dir();
+        let (inner, outer) = ("forc_pkg_test_alias_inner", "forc_pkg_test_alias_outer");
+        let (repo, _first) = LocalRepo::new(&[lib("inner", inner, ""), lib("outer", outer, "")]);
+        // `outer` declares `inner` by `path`, and one more time by `git` with a different name.
+        let url = &repo.url;
+        let deps = format!(
+            "{inner} = {{ path = \"../inner\" }}\n\
+             inner_git = {{ git = \"{url}\", branch = \"master\", package = \"{inner}\" }}"
+        );
+        let outer_dir = repo.dir.path().join("outer");
+        write_pkg(&outer_dir, outer, &deps, "lib.sw", "library;\n");
+        let commit = repo.commit_all();
+        let app_deps = format!("{outer} = {{ git = \"{url}\", branch = \"master\" }}");
+        let (app_dir, member_manifests) = app_with_deps(&app_deps);
+        let lock_path = app_dir.path().join("Forc.lock");
+
+        // The plan from the manifests, and then the plan from the lock file that the first one
+        // wrote.
+        for locked in [false, true] {
+            let plan = BuildPlan::from_lock_and_manifests(
+                &lock_path,
+                &member_manifests,
+                locked,
+                false,
+                &IPFSNode::default(),
+            )
+            .unwrap();
+            let graph = plan.graph();
+            let outer_node = graph
+                .node_indices()
+                .find(|&node| graph[node].name == outer)
+                .unwrap();
+            let mut edges: Vec<_> = graph
+                .edges_directed(outer_node, Direction::Outgoing)
+                .map(|edge| {
+                    let is_git = match &graph[edge.target()].source {
+                        source::Pinned::Git(pinned) => pinned.commit_hash == commit,
+                        _ => false,
+                    };
+                    (edge.weight().name.as_str(), is_git)
+                })
+                .collect();
+            edges.sort();
+            assert_eq!(
+                edges,
+                [(inner, false), ("inner_git", true)],
+                "locked: {locked}"
+            );
+        }
     }
 
     #[test]
