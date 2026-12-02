@@ -296,6 +296,8 @@ std = { git = "https://github.com/fuellabs/sway", branch = "my-feature" }
 
 > **Note:**
 > The examples above declare `std` as a registry dependency. A package that does not declare `std` gets it from the Sway git repository, and a patch under `[patch.'forc.pub']` does not apply to it: Forc prints a warning and uses the `std` of the release. To patch the implicit `std`, use the key `[patch.'https://github.com/fuellabs/sway']`, as shown at the start of this section. Write the key exactly as shown, in lower case.
+>
+> The key of a Git patch must be the same text as the URL in the dependency. If the key is different only in its letter case, in a `.git` suffix or in a `/` at the end, Forc does not apply the patch and prints a warning that shows the correct key.
 
 ### Important Notes
 

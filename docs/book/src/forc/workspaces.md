@@ -57,7 +57,7 @@ custom_lib = { path = "../custom-lib" }
 In this example, each workspace member that depends on the registry package `custom_lib` will use the local version instead of the registry version.
 
 > **Note:**
-> The implicit `std` dependency comes from the Sway git repository, not from the registry. To patch it, use the key `[patch.'https://github.com/fuellabs/sway']`, as in the example with a Git dependency above. A patch of `std` under `[patch.'forc.pub']` applies only to a package that declares `std` as a registry dependency. In all other cases Forc prints a warning and does not apply it.
+> The implicit `std` dependency comes from the Sway git repository, not from the registry. To patch it, use the key `[patch.'https://github.com/fuellabs/sway']`, as in the example with a Git dependency above. A patch of `std` under `[patch.'forc.pub']` applies only to a package that declares `std` as a registry dependency. For a package that gets `std` from a different source, Forc does not apply the patch and prints a warning.
 
 ## Some `forc` commands that support workspaces
 

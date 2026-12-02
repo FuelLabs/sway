@@ -78,7 +78,25 @@ A Git dependency takes the URL of the repository and, optionally, one reference:
 custom_lib = { git = "https://github.com/FuelLabs/custom_lib", tag = "v1.0.0" }
 ```
 
-Forc finds the package by its name in the repository, so the package does not need to be at the root of the repository. A `tag` or a `rev` gives the same source for each build. The standard library is a Git dependency of this kind: for a package that does not declare `std`, Forc adds a dependency on the Sway repository at the tag of the `forc` version.
+Forc finds the package by its name in the repository, so the package does not need to be at the root of the repository. For a `tag` or a `rev`, Forc fetches the source one time and then uses its local copy. For a branch, Forc looks for new commits in each build that is not offline. If the Git configuration or the environment gives a proxy, Forc uses it for the fetch.
+
+#### The Standard Library
+
+The standard library is a Git dependency. For a package that does not declare `std`, Forc adds a dependency on the Sway repository at the tag of the `forc` version. For `forc` 0.72.1, this is:
+
+```toml
+[dependencies]
+std = { git = "https://github.com/fuellabs/sway", tag = "v0.72.1" }
+```
+
+These environment variables select a different source for this implicit dependency:
+
+* `FORC_IMPLICIT_STD_PATH`: a local directory that holds the standard library. Forc then ignores the Git variables.
+* `FORC_IMPLICIT_STD_GIT`: the URL of a different repository, for example a mirror of the Sway repository.
+* `FORC_IMPLICIT_STD_GIT_TAG`: a different tag.
+* `FORC_IMPLICIT_STD_GIT_BRANCH`: a branch. Forc then ignores the tag.
+
+A package with `implicit-std = false` in its `[project]` table gets no implicit dependency.
 
 #### IPFS Source
 
@@ -114,7 +132,12 @@ inner = { git = "https://github.com/FuelLabs/custom_libs", tag = "v1.0.0" }
 outer = { git = "https://github.com/FuelLabs/custom_libs", tag = "v1.0.0" }
 ```
 
-This applies when one package in the repository has the name `inner`. If more packages have that name, Forc uses the package at the given path for `outer`, and the project gets a second copy for its own entry.
+The project gets a second copy of `inner` for its own entry in these cases:
+
+* The two entries have different references, or give different commits.
+* More than one package in the repository has the name `inner`.
+
+In each case, `outer` uses the `inner` of its own commit, at the given path. Contract dependencies are not combined: a contract that `outer` uses by `path` stays a separate copy.
 
 ## Removing Dependencies
 
