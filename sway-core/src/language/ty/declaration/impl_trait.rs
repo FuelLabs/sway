@@ -4,6 +4,7 @@ use crate::{
     engine_threading::*,
     has_changes,
     language::{parsed::ImplSelfOrTrait, CallPath},
+    transform,
     type_system::*,
     HasChanges,
 };
@@ -20,6 +21,7 @@ pub type TyImplItem = TyTraitItem;
 /// or trait impl, e.g.: `impl<A, B, C> Trait<A, B> for Type<C>`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TyImplSelfOrTrait {
+    pub attributes: transform::Attributes,
     pub impl_type_parameters: Vec<TypeParameter>,
     pub trait_name: CallPath,
     pub trait_type_arguments: Vec<GenericArgument>,
@@ -118,6 +120,7 @@ impl HashWithEngines for TyImplSelfOrTrait {
             trait_decl_ref,
             // these fields are not hashed because they aren't relevant/a
             // reliable source of obj v. obj distinction
+            attributes: _,
             span: _,
             supertrait_items: _,
         } = self;

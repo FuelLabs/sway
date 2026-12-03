@@ -317,7 +317,18 @@ impl<'cfg> ControlFlowGraph<'cfg> {
             })
             .collect::<Vec<_>>();
 
-        let all_warnings = [dead_enum_variant_warnings, dead_ast_node_warnings].concat();
+        // Graph edges can cross the impl's source boundary, and some nodes have no
+        // lexical parent in the graph. Use each warning's span to scope the allowance.
+        let all_warnings: Vec<_> = dead_enum_variant_warnings
+            .into_iter()
+            .chain(dead_ast_node_warnings)
+            .filter(|warning| {
+                !self
+                    .dead_code_allowed_impl_spans
+                    .iter()
+                    .any(|span| span.contains(&warning.span))
+            })
+            .collect();
         // filter out any overlapping spans -- if a span is contained within another one,
         // remove it.
         all_warnings
@@ -635,6 +646,13 @@ fn connect_declaration<'eng: 'cfg, 'cfg>(
         }
         ty::TyDecl::ImplSelfOrTrait(ty::ImplSelfOrTrait { decl_id, .. }) => {
             let impl_trait_decl = decl_engine.get_impl_self_or_trait(decl_id);
+            // Read the allowance from the declaration because a generated ABI and its
+            // impl can share a graph node.
+            if impl_trait_decl.attributes.has_allow_dead_code() {
+                graph
+                    .dead_code_allowed_impl_spans
+                    .push(impl_trait_decl.span.clone());
+            }
             let ty::TyImplSelfOrTrait {
                 trait_name,
                 items,
