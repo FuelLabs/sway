@@ -132,6 +132,7 @@ impl TyImplSelfOrTrait {
         });
 
         let ImplSelfOrTrait {
+            attributes,
             impl_type_parameters,
             trait_name,
             trait_type_arguments,
@@ -315,6 +316,7 @@ impl TyImplSelfOrTrait {
                             reserved_impl_trait_decl_id,
                         )?;
                         ty::TyImplSelfOrTrait {
+                            attributes: attributes.clone(),
                             impl_type_parameters: new_impl_type_parameters,
                             trait_name: trait_name.clone(),
                             trait_type_arguments,
@@ -402,6 +404,7 @@ impl TyImplSelfOrTrait {
                         );
 
                         ty::TyImplSelfOrTrait {
+                            attributes: attributes.clone(),
                             impl_type_parameters: vec![], // this is empty because abi definitions don't support generics
                             trait_name: trait_name.clone(),
                             trait_type_arguments: vec![], // this is empty because abi definitions don't support generics
@@ -440,6 +443,7 @@ impl TyImplSelfOrTrait {
         impl_self: &ImplSelfOrTrait,
     ) -> Result<ty::TyDecl, ErrorEmitted> {
         let ImplSelfOrTrait {
+            attributes,
             impl_type_parameters,
             implementing_for,
             items,
@@ -716,6 +720,7 @@ impl TyImplSelfOrTrait {
                     }
 
                     let mut impl_trait = ty::TyImplSelfOrTrait {
+                        attributes: attributes.clone(),
                         impl_type_parameters: new_impl_type_parameters,
                         trait_name,
                         trait_type_arguments: vec![], // this is empty because impl self's don't support generics on the "Self" trait,

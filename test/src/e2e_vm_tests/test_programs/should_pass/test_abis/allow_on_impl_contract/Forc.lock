@@ -1,0 +1,8 @@
+[[package]]
+name = "allow_on_impl_contract"
+source = "member"
+dependencies = ["std"]
+
+[[package]]
+name = "std"
+source = "path+from-root-845713BE78BB6C72"

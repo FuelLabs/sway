@@ -191,8 +191,9 @@ pub fn item_to_ast_nodes(
                     AstNodeContent::Declaration(Declaration::ImplSelfOrTrait(impl_contract_id)),
                 ],
                 None => {
-                    let impl_decl =
-                        item_impl_to_impl_declaration(context, handler, engines, item_impl)?;
+                    let impl_decl = item_impl_to_impl_declaration(
+                        context, handler, engines, item_impl, attributes,
+                    )?;
                     decl(impl_decl)
                 }
             }
@@ -773,6 +774,7 @@ pub fn item_impl_to_impl_declaration(
     handler: &Handler,
     engines: &Engines,
     item_impl: ItemImpl,
+    attributes: Attributes,
 ) -> Result<Declaration, ErrorEmitted> {
     let block_span = item_impl.span();
 
@@ -852,6 +854,7 @@ pub fn item_impl_to_impl_declaration(
                 path_type_to_call_path_and_type_arguments(context, handler, engines, path_type)?;
             let impl_trait = ImplSelfOrTrait {
                 is_self: false,
+                attributes,
                 impl_type_parameters,
                 trait_name: trait_name.to_call_path(handler)?,
                 trait_type_arguments,
@@ -866,6 +869,7 @@ pub fn item_impl_to_impl_declaration(
         None => {
             let impl_self = ImplSelfOrTrait {
                 is_self: true,
+                attributes,
                 trait_name: CallPath {
                     callpath_type: CallPathType::Ambiguous,
                     prefixes: vec![],
@@ -1036,8 +1040,8 @@ fn handle_impl_contract(
 
     // Create impl declaration for the contract implementing the ABI.
     let impl_contract = ImplSelfOrTrait {
-        // TODO: Add `attributes: attributes.clone()` once https://github.com/FuelLabs/sway/issues/7579 is implemented.
         is_self: false,
+        attributes: attributes.clone(),
         impl_type_parameters: vec![],
         trait_name: CallPath {
             prefixes: vec![],

@@ -1,0 +1,19 @@
+category = "compile"
+expected_warnings = 8
+
+# check: $()old_api(); // inherent control
+# nextln: $()Function "old_api" is deprecated.
+# check: $()const INHERITED: u64 = OLD_VALUE;
+# nextln: $()Constant "OLD_VALUE" is deprecated.
+# check: $()old_api(); // trait-provided body
+# nextln: $()Function "old_api" is deprecated.
+# check: $()old_api(); // trait impl control
+# nextln: $()Function "old_api" is deprecated.
+# check: $()unused_control_parameter: u64) {
+# nextln: $()This declaration is never used.
+# check: $()let unused_control_local = 1u64;
+# nextln: $()This declaration is never used.
+# check: $()fn unused_control(self) {}
+# nextln: $()This method is never called.
+# check: $()fn unused_control_trait(self) {}
+# nextln: $()This method is never called.

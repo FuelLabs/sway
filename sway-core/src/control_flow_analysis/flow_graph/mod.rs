@@ -33,6 +33,7 @@ pub struct ControlFlowGraph<'cfg> {
     pub(crate) pending_entry_points_edges: Vec<(NodeIndex, ControlFlowGraphEdge)>,
     pub(crate) namespace: ControlFlowNamespace,
     pub(crate) decls: HashMap<IdentUnique, NodeIndex>,
+    pub(super) dead_code_allowed_impl_spans: Vec<Span>,
     pub(crate) engines: &'cfg Engines,
 }
 
@@ -46,6 +47,7 @@ impl<'cfg> ControlFlowGraph<'cfg> {
             pending_entry_points_edges: Default::default(),
             namespace: Default::default(),
             decls: Default::default(),
+            dead_code_allowed_impl_spans: vec![],
             engines,
         }
     }
