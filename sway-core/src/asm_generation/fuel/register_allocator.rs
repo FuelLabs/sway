@@ -263,7 +263,7 @@ pub(crate) fn coalesce_registers(
                         let safe = briggs_safety || george_safety;
 
                         // If r1 and r2 are connected in the interference graph (i.e. their
-                        // respective liveness ranges overalp), preserve the MOVE instruction by
+                        // respective liveness ranges overlap), preserve the MOVE instruction by
                         // adding it to reduced_ops
                         if interference_graph.contains_edge(*ix1, *ix2)
                             || interference_graph.contains_edge(*ix2, *ix1)
