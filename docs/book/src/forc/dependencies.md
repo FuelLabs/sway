@@ -136,6 +136,7 @@ Forc does not combine the two, and the project has two entries for `inner`, in t
 
 * The two entries of the project have different references, or give different commits.
 * More than one package in the repository has the name `inner`.
+* A different package that `outer` uses by `path`, directly or through one of its `path` dependencies, is such a case. Forc then combines none of the `path` dependencies of `outer`, so that `outer` and its `path` dependencies share one copy of each package.
 
 In each case, `outer` uses the `inner` of its own commit. Contract dependencies are not combined: a contract that `outer` uses by `path` stays a separate entry.
 

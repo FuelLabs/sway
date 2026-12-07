@@ -1564,33 +1564,37 @@ fn fetch_pkg_graph(
     )
 }
 
-/// The git pin for a `path` dependency of a package that comes from a git source.
+/// The git pin for the `path` library dependencies of a package that comes from a git source, and
+/// the directory of the repository checkout of that package.
 ///
 /// A package in a repository can use `path` for the other packages of the repository. Such a
 /// dependency comes from the same repository and the same commit as its parent, so it gets the
 /// git pin of the parent. A project that depends on some of these packages by `git`, with the same
 /// reference, then gets one node for each package.
 ///
-/// Returns `None`, and the dependency stays a `path` dependency, if:
+/// The decision is one decision for all the `path` library dependencies of `parent`, and for the
+/// `path` library dependencies of those packages. A package with a git pin gets its own checkout,
+/// so a `path` dependency that two packages share would be two nodes if only one of the two had
+/// the git pin. Returns `None`, and all these dependencies stay `path` dependencies, if:
 ///
-/// - the dependency is a contract dependency,
-/// - the parent does not come from a git source,
-/// - the path goes out of the repository checkout, or
-/// - a search by name in the repository does not give exactly this package, which is how a `git`
-///   dependency finds its package.
+/// - the parent does not come from a git source, or
+/// - one of the dependencies cannot have the git pin, see [path_deps_can_have_git_pin].
 ///
-/// A contract dependency stays a `path` dependency because each salt gives a different contract.
-/// One node holds one salt, so two declarations of a contract with different salts need two
-/// nodes.
-fn git_pin_of_path_dep(
+/// A dependency with a path that goes out of the repository checkout, for example from a patch,
+/// is not a package of the repository. It always stays a `path` dependency, and it has no effect
+/// on the decision: its directory is the same for each checkout.
+///
+/// A contract dependency always stays a `path` dependency, because each salt gives a different
+/// contract. One node holds one salt, so two declarations of a contract with different salts need
+/// two nodes. A contract dependency does not give its types to the parent, so a package that it
+/// shares with the parent can be two nodes.
+fn git_pin_for_path_deps(
     parent: &Pinned,
-    dep_name: &str,
-    dep_source: &Source,
-    dep_kind: &DepKind,
-) -> Option<source::git::Pinned> {
-    let (source::Pinned::Git(parent_git), Source::Path(dep_dir), DepKind::Library) =
-        (&parent.source, dep_source, dep_kind)
-    else {
+    parent_manifest: &PackageManifestFile,
+    member_manifests: &MemberManifestFiles,
+    is_free_or_at_commit: &dyn Fn(&Pkg, &str) -> bool,
+) -> Option<(source::git::Pinned, PathBuf)> {
+    let source::Pinned::Git(parent_git) = &parent.source else {
         return None;
     };
     let repo_root = source::git::commit_path(
@@ -1600,9 +1604,86 @@ fn git_pin_of_path_dep(
     )
     .canonicalize()
     .ok()?;
-    (dep_dir.starts_with(&repo_root)
-        && crate::manifest::is_only_match_within(&repo_root, dep_name, dep_dir))
-    .then(|| parent_git.clone())
+    // The graph can hold a node for a package from the same repository and reference, but at a
+    // commit that is not the commit of the parent: the reference moved between two pins, or an
+    // offline build found an older checkout. The parent then builds with the packages of its own
+    // commit, as `path` dependencies.
+    let is_at_parent_commit = |name: &str| {
+        let pkg = Pkg {
+            name: name.to_string(),
+            source: Source::Git(parent_git.source.clone()),
+        };
+        is_free_or_at_commit(&pkg, &parent_git.commit_hash)
+    };
+    let mut visited = HashSet::default();
+    path_deps_can_have_git_pin(
+        &repo_root,
+        parent_manifest,
+        member_manifests,
+        &is_at_parent_commit,
+        &mut visited,
+    )
+    .then(|| (parent_git.clone(), repo_root))
+}
+
+/// Returns `true` if each `path` library dependency of the package of `manifest` that is in the
+/// checkout at `repo_root`, and each such dependency below it, can have the git pin of the
+/// checkout.
+///
+/// A dependency cannot have the git pin if:
+///
+/// - its manifest declares the package more than one time. A node has one edge from a parent, and
+///   an edge has one name, so each declaration needs its own node to keep its dependency name,
+/// - a search by name in the repository does not give exactly this package, which is how a `git`
+///   dependency finds its package,
+/// - the graph holds the package from the same source at a different commit, or
+/// - its manifest cannot be read.
+fn path_deps_can_have_git_pin(
+    repo_root: &Path,
+    manifest: &PackageManifestFile,
+    member_manifests: &MemberManifestFiles,
+    is_at_parent_commit: &dyn Fn(&str) -> bool,
+    visited: &mut HashSet<PathBuf>,
+) -> bool {
+    let pkg_name = |dep_name: &'_ String, dep: &'_ Dependency| -> String {
+        dep.package().unwrap_or(dep_name).to_string()
+    };
+    let mut declarations: HashMap<String, usize> = HashMap::new();
+    let contract_deps = manifest.contract_deps().map(|(n, d)| (n, &d.dependency));
+    for (dep_name, dep) in manifest.deps().chain(contract_deps) {
+        *declarations.entry(pkg_name(dep_name, dep)).or_default() += 1;
+    }
+    for (dep_name, dep) in manifest.deps() {
+        let name = pkg_name(dep_name, dep);
+        let source = Source::from_manifest_dep_patched(manifest, &name, dep, member_manifests);
+        let dep_dir = match source {
+            Ok(Source::Path(dep_dir)) if dep_dir.starts_with(repo_root) => dep_dir,
+            Ok(_) => continue,
+            Err(_) => return false,
+        };
+        if declarations.get(&name) != Some(&1) {
+            return false;
+        }
+        // The other conditions are the same for each manifest that declares this package.
+        if !visited.insert(dep_dir.clone()) {
+            continue;
+        }
+        let can_have_git_pin = crate::manifest::is_only_match_within(repo_root, &name, &dep_dir)
+            && is_at_parent_commit(&name)
+            && PackageManifestFile::from_dir(&dep_dir).is_ok_and(|dep_manifest| {
+                path_deps_can_have_git_pin(
+                    repo_root,
+                    &dep_manifest,
+                    member_manifests,
+                    is_at_parent_commit,
+                    visited,
+                )
+            });
+        if !can_have_git_pin {
+            return false;
+        }
+    }
+    true
 }
 
 /// If `pkg` is the standard library from a git source, add to the error of its fetch the ways to
@@ -1659,42 +1740,35 @@ fn fetch_deps(
                 .map(|(n, d)| (n.clone(), d.clone(), DepKind::Library)),
         )
         .collect();
-    // The count of the declarations of each package in this manifest. A manifest can declare one
-    // package more than one time, with different dependency names.
-    let mut declarations: HashMap<String, usize> = HashMap::new();
-    for (dep_name, dep, _) in &deps {
-        let name = dep.package().unwrap_or(dep_name).to_string();
-        *declarations.entry(name).or_default() += 1;
-    }
+    // The git pin that the `path` library dependencies of this package get, if they can get it,
+    // and the directory of the repository checkout that holds them.
+    let path_deps_git_pin = git_pin_for_path_deps(
+        &graph[node],
+        package_manifest,
+        member_manifests,
+        &|pkg, commit_hash| {
+            fetched
+                .get(pkg)
+                .is_none_or(|&existing| match &graph[existing].source {
+                    source::Pinned::Git(git) => git.commit_hash == commit_hash,
+                    _ => false,
+                })
+        },
+    );
     for (dep_name, dep, dep_kind) in deps {
         let name = dep.package().unwrap_or(&dep_name);
         let parent_manifest = &manifest_map[&parent_id];
         let source =
             Source::from_manifest_dep_patched(parent_manifest, name, &dep, member_manifests)
                 .context(format!("Failed to source dependency: {dep_name}"))?;
-        // The graph can hold a node for this package from the same repository and reference, but
-        // at a commit that is not the commit of the parent: the reference moved between two pins,
-        // or an offline build found an older checkout. The dependency then stays a `path`
-        // dependency, so that the parent builds with the package of its own commit.
-        //
-        // A package that this manifest declares more than one time also keeps its `path` source.
-        // A node has one edge from a parent, and an edge has one name, so each declaration needs
-        // its own node to keep its dependency name.
-        let is_only_declaration = declarations.get(name) == Some(&1);
-        let git_pin = git_pin_of_path_dep(&graph[node], name, &source, &dep_kind)
-            .filter(|_| is_only_declaration)
-            .filter(|pin| {
-                let pkg = Pkg {
-                    name: name.to_string(),
-                    source: Source::Git(pin.source.clone()),
-                };
-                fetched
-                    .get(&pkg)
-                    .is_none_or(|&existing| match &graph[existing].source {
-                        source::Pinned::Git(git) => git.commit_hash == pin.commit_hash,
-                        _ => false,
-                    })
-            });
+        let git_pin = match (&path_deps_git_pin, &source, &dep_kind) {
+            (Some((pin, repo_root)), Source::Path(dep_dir), DepKind::Library)
+                if dep_dir.starts_with(repo_root) =>
+            {
+                Some(pin.clone())
+            }
+            _ => None,
+        };
         let source = match &git_pin {
             Some(pinned) => Source::Git(pinned.source.clone()),
             None => source,
@@ -3544,6 +3618,147 @@ mod test {
         let manifest = &plan.manifest_map()[&graph[node].id()];
         assert!(manifest.dir().ends_with("inner"));
         assert!(!manifest.dir().ends_with("fixtures/inner"));
+    }
+
+    /// The nodes of the package `name`, with the count of the edges that go into each node.
+    fn nodes_with_parent_counts(plan: &BuildPlan, name: &str) -> Vec<(bool, usize)> {
+        let graph = plan.graph();
+        graph
+            .node_indices()
+            .filter(|&node| graph[node].name == name)
+            .map(|node| {
+                let is_path = matches!(graph[node].source, source::Pinned::Path(_));
+                let parents = graph.edges_directed(node, Direction::Incoming).count();
+                (is_path, parents)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn path_dep_that_two_packages_share_is_one_node_when_it_has_an_ambiguous_name() {
+        let _home_lock = lock_home_dir();
+        let (inner, middle, outer) = (
+            "forc_pkg_test_share_inner",
+            "forc_pkg_test_share_middle",
+            "forc_pkg_test_share_outer",
+        );
+        let (repo, _commit) = LocalRepo::new(&[
+            lib("inner", inner, ""),
+            // A second package with the name of `inner`, so `inner` stays a `path` dependency.
+            lib("fixtures/inner", inner, ""),
+            lib(
+                "middle",
+                middle,
+                "forc_pkg_test_share_inner = { path = \"../inner\" }",
+            ),
+            lib(
+                "outer",
+                outer,
+                "forc_pkg_test_share_middle = { path = \"../middle\" }\n\
+                 forc_pkg_test_share_inner = { path = \"../inner\" }",
+            ),
+        ]);
+        let deps = format!("{outer} = {{ git = \"{}\", tag = \"v1\" }}", repo.url);
+        let (app_dir, member_manifests) = app_with_deps(&deps);
+        let lock_path = app_dir.path().join("Forc.lock");
+
+        // The plan from the manifests, and then the plan from the lock file that the first one
+        // wrote.
+        for locked in [false, true] {
+            let plan = BuildPlan::from_lock_and_manifests(
+                &lock_path,
+                &member_manifests,
+                locked,
+                false,
+                &IPFSNode::default(),
+            )
+            .unwrap();
+            // `middle` has no git pin and no checkout of its own, so `outer` and `middle` use the
+            // same `inner`.
+            assert_eq!(
+                nodes_with_parent_counts(&plan, inner),
+                [(true, 2)],
+                "locked: {locked}"
+            );
+            assert_eq!(
+                nodes_with_parent_counts(&plan, middle),
+                [(true, 1)],
+                "locked: {locked}"
+            );
+        }
+    }
+
+    #[test]
+    fn path_deps_stay_path_deps_when_a_package_below_one_of_them_cannot_have_the_git_pin() {
+        let _home_lock = lock_home_dir();
+        let (dup, inner, middle, outer) = (
+            "forc_pkg_test_below_dup",
+            "forc_pkg_test_below_inner",
+            "forc_pkg_test_below_middle",
+            "forc_pkg_test_below_outer",
+        );
+        let (repo, _commit) = LocalRepo::new(&[
+            lib("dup", dup, ""),
+            lib("fixtures/dup", dup, ""),
+            lib("inner", inner, ""),
+            // `middle` uses a package with an ambiguous name, and it uses `inner`.
+            lib(
+                "middle",
+                middle,
+                "forc_pkg_test_below_dup = { path = \"../dup\" }\n\
+                 forc_pkg_test_below_inner = { path = \"../inner\" }",
+            ),
+            // `outer` uses `inner` too. The name of `inner` is not ambiguous.
+            lib(
+                "outer",
+                outer,
+                "forc_pkg_test_below_inner = { path = \"../inner\" }\n\
+                 forc_pkg_test_below_middle = { path = \"../middle\" }",
+            ),
+        ]);
+        let deps = format!("{outer} = {{ git = \"{}\", tag = \"v1\" }}", repo.url);
+        let (_app_dir, plan) = plan_with_deps(&deps);
+
+        // `inner` is not a git package for `outer` and a `path` package for `middle`.
+        assert_eq!(nodes_with_parent_counts(&plan, inner), [(true, 2)]);
+        assert_eq!(nodes_with_parent_counts(&plan, middle), [(true, 1)]);
+        assert_eq!(nodes_with_parent_counts(&plan, dup), [(true, 1)]);
+    }
+
+    #[test]
+    fn path_deps_get_the_git_pin_when_a_different_dependency_is_out_of_the_repository() {
+        let _home_lock = lock_home_dir();
+        let (ext, inner, outer) = (
+            "forc_pkg_test_patched_ext",
+            "forc_pkg_test_patched_inner",
+            "forc_pkg_test_patched_outer",
+        );
+        let (repo, _first) = LocalRepo::new(&[
+            lib("ext", ext, ""),
+            lib("inner", inner, ""),
+            lib("outer", outer, ""),
+        ]);
+        // `outer` uses `inner` by `path`. It uses `ext` by `git`, and its manifest replaces `ext`
+        // with a local directory that is not in the repository.
+        let local = tempfile::tempdir().unwrap();
+        let local_ext = local.path().join("ext");
+        write_pkg(&local_ext, ext, "", "lib.sw", "library;\n");
+        let url = &repo.url;
+        let deps = format!(
+            "{inner} = {{ path = \"../inner\" }}\n\
+             {ext} = {{ git = \"{url}\", branch = \"master\" }}\n\n\
+             [patch.'{url}']\n{ext} = {{ path = \"{}\" }}",
+            local_ext.display()
+        );
+        let outer_dir = repo.dir.path().join("outer");
+        write_pkg(&outer_dir, outer, &deps, "lib.sw", "library;\n");
+        let commit = repo.commit_all();
+        let app_deps = format!("{outer} = {{ git = \"{url}\", branch = \"master\" }}");
+        let (_app_dir, plan) = plan_with_deps(&app_deps);
+
+        // `ext` stays a `path` dependency, and it does not stop the git pin of `inner`.
+        assert_eq!(nodes_with_parent_counts(&plan, ext), [(true, 1)]);
+        assert_eq!(git_commit_of(&plan, inner), commit);
     }
 
     #[test]
