@@ -51,10 +51,13 @@ Example with registry dependency:
 members = ["contract-a", "contract-b", "script"]
 
 [patch.'forc.pub']
-std = { path = "../custom-std" }
+custom_lib = { path = "../custom-lib" }
 ```
 
-In this example, all workspace members will use the local custom version of `std` instead of the registry version.
+In this example, each workspace member that depends on the registry package `custom_lib` will use the local version instead of the registry version.
+
+> **Note:**
+> The implicit `std` dependency comes from the Sway git repository, not from the registry. To patch it, use the key `[patch.'https://github.com/fuellabs/sway']`, as in the example with a Git dependency above. A patch of `std` under `[patch.'forc.pub']` applies only to a package that declares `std` as a registry dependency. For a package that gets `std` from a different source, Forc does not apply the patch and prints a warning.
 
 ## Some `forc` commands that support workspaces
 

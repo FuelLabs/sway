@@ -404,6 +404,9 @@ mod tests {
     }
 
     /// Exercises the Kubo RPC path used in production: POST `/api/v0/cat` (no daemon required).
+    // The guard is held across awaits on purpose: the test runs on a current-thread runtime, and
+    // the lock only keeps other tests out while `HOME` points to the temporary directory.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn test_fetch_with_local_node_post_cat() -> Result<()> {
         use std::io::Write;
@@ -443,6 +446,9 @@ mod tests {
         std::fs::write(api_file, format!("/ip4/127.0.0.1/tcp/{port}"))?;
 
         // Wiremock binds a random port; point `~/.ipfs/api` at it for this test only.
+        let _home_lock = crate::source::HOME_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let previous_home = std::env::var_os("HOME");
         unsafe { std::env::set_var("HOME", temp_home.path()) };
         let _restore_home = scopeguard::guard(previous_home, |previous| {

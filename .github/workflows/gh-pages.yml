@@ -65,6 +65,8 @@ jobs:
         run: |
           cargo uninstall forc-mcp || true
           rm -f "${CARGO_HOME:-$HOME/.cargo}/bin/forc-mcp"
+          cargo uninstall forc-publish || true
+          rm -f "${CARGO_HOME:-$HOME/.cargo}/bin/forc-publish"
           if [[ -d ./forc-plugins/forc-client ]]; then
             # Before the plugin repository split, release tags carried these
             # plugins in-tree. Use those exact sources when backfilling docs.
