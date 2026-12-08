@@ -2,7 +2,7 @@
 * @FuelLabs/sway-compiler
 
 # Documentation
-/docs/ @FuelLabs/sway-compiler @FuelLabs/onchain @FuelLabs/Devrel
+/docs/ @FuelLabs/sway-compiler @FuelLabs/onchain
 
 # Sway files and standard library
 /examples/ @FuelLabs/sway-compiler @FuelLabs/onchain
