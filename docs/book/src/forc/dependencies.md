@@ -82,11 +82,11 @@ Forc finds the package by its name in the repository, so the package does not ne
 
 #### The Standard Library
 
-The standard library is a Git dependency. For a package that does not declare `std`, Forc adds a dependency on the Sway repository at the tag of the `forc` version. A nightly build of `forc` uses the commit of that build in place of the tag. For `forc` 0.72.1, this is:
+The standard library is a Git dependency. For a package that does not declare `std`, Forc adds a dependency on the Sway repository at the tag of the `forc` version. A nightly build of `forc` uses the commit of that build in place of the tag. For `forc` 0.73.0, this is:
 
 ```toml
 [dependencies]
-std = { git = "https://github.com/fuellabs/sway", tag = "v0.72.1" }
+std = { git = "https://github.com/fuellabs/sway", tag = "v0.73.0" }
 ```
 
 These environment variables select a different source for this implicit dependency:
