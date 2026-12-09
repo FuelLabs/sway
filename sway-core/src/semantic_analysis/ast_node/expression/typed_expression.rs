@@ -47,6 +47,7 @@ use sway_error::{
     convert_parse_tree_error::ConvertParseTreeError,
     error::{CompileError, StructFieldUsageContext},
     handler::{ErrorEmitted, Handler},
+    type_error::TypeError,
     warning::{CompileWarning, Warning},
 };
 use sway_types::{integer_bits::IntegerBits, u256::U256, BaseIdent, Ident, Named, Span, Spanned};
@@ -2112,32 +2113,37 @@ impl ty::TyExpression {
             .iter()
             .map(|expr| {
                 let span = expr.span();
+                let type_annotation = type_engine.insert(engines, initial_type.clone(), None);
                 let ctx = ctx
                     .by_ref()
                     .with_help_text("")
-                    .with_type_annotation(type_engine.insert(engines, initial_type.clone(), None));
+                    .with_type_annotation(type_annotation);
 
-                // type_check_analyze unification will give the final error
-                handler.discard_if(
-                    engines,
-                    |type_check_handler| {
-                        Self::type_check(type_check_handler, ctx, expr)
-                            .unwrap_or_else(|err| ty::TyExpression::error(err, span, engines))
-                    },
-                    // TODO: The errors are deliberately dropped here, although only the
-                    //       unification errors will be re-reported by the later unification
-                    //       analysis. E.g., errors in item declarations inside of the
-                    //       element's block expression get lost, and the invalid program
-                    //       compiles: https://github.com/FuelLabs/sway/issues/7759
-                    //       Once that issue is fixed, adjust the condition to not to
-                    //       discard the dropped errors.
-                    |_, result| {
-                        !matches!(
-                            &*engines.te().get(result.return_type),
-                            TypeInfo::ErrorRecovery(_)
-                        )
-                    },
-                )
+                let (result, type_check_handler) =
+                    Handler::speculate(engines, |type_check_handler| {
+                        Self::type_check(type_check_handler, ctx, expr).unwrap_or_else(|err| {
+                            ty::TyExpression::error(err, span.clone(), engines)
+                        })
+                    });
+
+                // The mismatch between the element and the expected array element type is
+                // reported by the later type_check_analyze unification. Filter it out even
+                // if it was emitted while propagating the type annotation within the element.
+                // Keep every other diagnostic from the element type check.
+                let expected_type = engines.help_out(type_annotation).to_string();
+                let received_type = engines.help_out(result.return_type).to_string();
+                type_check_handler.retain_err(|err| {
+                    !matches!(
+                        err,
+                        CompileError::TypeError(TypeError::MismatchedType {
+                            expected,
+                            received,
+                            ..
+                        }) if expected == &expected_type && received == &received_type
+                    )
+                });
+                handler.append(type_check_handler);
+                result
             })
             .collect();
 
