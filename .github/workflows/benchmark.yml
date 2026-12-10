@@ -24,13 +24,13 @@ permissions:
 
 jobs:
   benchmarks:
-    runs-on: warp-ubuntu-latest-x64-4x
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          cache-provider: "warpbuild"
+          cache-provider: "github"
 
       - uses: taiki-e/install-action@v2
         with:
