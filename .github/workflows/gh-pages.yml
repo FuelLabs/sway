@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   deploy:
-    runs-on: ubuntu-latest # needs a lot of disk; see "Free disk space"
+    runs-on: ubuntu-24.04 # needs a lot of disk; see "Free disk space"
     steps:
       # Hosted runners ship ~14 GB free on /; this job needs much more.
       - name: Free disk space

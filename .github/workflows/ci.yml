@@ -112,7 +112,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   build-sway-lib-std:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       - name: Install toolchain
@@ -128,7 +128,7 @@ jobs:
         run: forc build --path sway-lib-std
 
   build-sway-examples:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       - name: Install toolchain
@@ -142,7 +142,7 @@ jobs:
         run: cargo run --locked -p forc -- build --locked --path ./examples/Forc.toml
 
   build-reference-examples:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       - name: Install toolchain
@@ -221,7 +221,7 @@ jobs:
           .github/workflows/scripts/check-sdk-harness-version.sh
 
   build-mdbook:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       - name: Install toolchain
@@ -294,7 +294,7 @@ jobs:
         run: forc doc --path ./sway-lib-std
 
   cargo-build-workspace:
-    runs-on: ${{ vars.LARGE_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.LARGE_RUNNER || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v6
       - name: Install toolchain
@@ -350,7 +350,7 @@ jobs:
         run: cargo fmt --all -- --check
 
   cargo-run-e2e-test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: get-fuel-core-version
     steps:
       - uses: actions/checkout@v6
@@ -375,7 +375,7 @@ jobs:
           cargo run --locked --release --bin test -- --locked
 
   cargo-run-e2e-test-release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: get-fuel-core-version
     steps:
       - uses: actions/checkout@v6
@@ -401,7 +401,7 @@ jobs:
 
   # TODO: Remove this upon merging std tests with the rest of the E2E tests.
   cargo-test-lib-std:
-    runs-on: ${{ vars.LARGE_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.LARGE_RUNNER || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v6
       - name: Install toolchain
@@ -446,7 +446,7 @@ jobs:
         run: cargo test --locked --release --manifest-path ./test/src/sdk-harness/Cargo.toml -- --nocapture
 
   forc-run-benchmarks:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment: fuel-sway-bot
     permissions:
       contents: write
@@ -494,7 +494,7 @@ jobs:
           default_author: github_actions
 
   forc-unit-tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       - name: Install toolchain
@@ -561,7 +561,7 @@ jobs:
 
   cargo-test-tools:
     name: Build and test various forc tools
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: get-fuel-core-version
     strategy:
       matrix:
@@ -690,7 +690,7 @@ jobs:
         pre-publish-check,
       ]
     if: github.event_name == 'release' && github.event.action == 'published'
-    runs-on: ubuntu-latest # needs a lot of disk; see "Free disk space"
+    runs-on: ubuntu-24.04 # needs a lot of disk; see "Free disk space"
 
     steps:
       # Hosted runners ship ~14 GB free on /; this job needs much more.
