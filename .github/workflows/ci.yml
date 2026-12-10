@@ -694,10 +694,19 @@ jobs:
 
     steps:
       # Hosted runners ship ~14 GB free on /; this job needs much more.
+      # Drop preinstalled SDKs and tool caches this job does not use
+      # (frees roughly 30-40 GB). The tool cache dir itself stays, since
+      # setup actions such as actions-mdbook install into it.
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          sudo docker image prune -af
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /usr/local/share/boost /usr/share/swift /usr/local/share/powershell \
+            /usr/local/share/chromium /usr/local/julia* /usr/lib/jvm /opt/microsoft /opt/google \
+            /opt/az /opt/pipx /usr/share/miniconda
+          sudo find /opt/hostedtoolcache -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          sudo docker system prune -af
+          sudo swapoff -a && sudo rm -f /mnt/swapfile
           df -h /
       - name: Checkout repository
         uses: actions/checkout@v6
