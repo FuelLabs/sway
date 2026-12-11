@@ -719,6 +719,32 @@ fn vec_from_raw_slice_slice_size_not_multiple_of_vec_elem_size() {
     assert_eq(vec.get(0).unwrap(), 42);
 }
 
+#[test]
+fn vec_try_from_raw_slice() {
+    let input = [42u64, 43u64];
+    let slice = raw_slice::from_parts::<u64>(__addr_of(input), 2);
+    let vec = Vec::<u64>::try_from_raw_slice(slice).unwrap();
+
+    assert(vec.ptr() != slice.ptr());
+    assert_eq(vec.len(), 2);
+    assert_eq(vec.capacity(), 2);
+    assert_eq(vec.get(0), Some(42));
+    assert_eq(vec.get(1), Some(43));
+
+    let partial = raw_slice::from_parts::<u8>(slice.ptr(), __size_of::<u64>() + 1);
+    assert(Vec::<u64>::try_from_raw_slice(partial).is_none());
+}
+
+#[test]
+fn vec_try_from_raw_slice_empty() {
+    let slice = Vec::<u64>::new().as_raw_slice();
+    let vec = Vec::<u64>::try_from_raw_slice(slice).unwrap();
+
+    assert(vec.is_empty());
+    assert_eq(vec.capacity(), 0);
+    assert(Vec::<()>::try_from_raw_slice(slice).is_none());
+}
+
 #[test()]
 fn vec_from_moved_raw_slice_empty_slice() {
     let content_ptr = std::alloc::alloc_bytes(0);
