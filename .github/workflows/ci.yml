@@ -112,7 +112,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   build-sway-lib-std:
-    runs-on: warp-ubuntu-latest-x64-4x
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       - name: Install toolchain
@@ -121,14 +121,14 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@v2
         with:
-          cache-provider: "warpbuild"
+          cache-provider: "github"
       - name: Install Forc
         run: cargo install --locked --path ./forc
       - name: Build sway-lib-std
         run: forc build --path sway-lib-std
 
   build-sway-examples:
-    runs-on: warp-ubuntu-latest-x64-4x
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       - name: Install toolchain
@@ -137,12 +137,12 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@v2
         with:
-          cache-provider: "warpbuild"
+          cache-provider: "github"
       - name: Build Sway examples workspace
         run: cargo run --locked -p forc -- build --locked --path ./examples/Forc.toml
 
   build-reference-examples:
-    runs-on: warp-ubuntu-latest-x64-4x
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       - name: Install toolchain
@@ -151,7 +151,7 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@v2
         with:
-          cache-provider: "warpbuild"
+          cache-provider: "github"
       - name: Build Sway examples workspace
         run: cargo run --locked -p forc -- build --locked --path ./docs/reference/src/code/Forc.toml
 
@@ -221,7 +221,7 @@ jobs:
           .github/workflows/scripts/check-sdk-harness-version.sh
 
   build-mdbook:
-    runs-on: warp-ubuntu-latest-x64-4x
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       - name: Install toolchain
@@ -230,7 +230,7 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@v2
         with:
-          cache-provider: "warpbuild"
+          cache-provider: "github"
       - name: Install Forc
         run: cargo install --locked --path ./forc
       - name: Install Forc plugins
@@ -294,7 +294,7 @@ jobs:
         run: forc doc --path ./sway-lib-std
 
   cargo-build-workspace:
-    runs-on: warp-ubuntu-latest-x64-8x
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       - name: Install toolchain
@@ -303,7 +303,7 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@v2
         with:
-          cache-provider: "warpbuild"
+          cache-provider: "github"
       - name: "Build Workspace"
         run: cargo build --locked --workspace --all-features --all-targets
         env:
@@ -350,7 +350,7 @@ jobs:
         run: cargo fmt --all -- --check
 
   cargo-run-e2e-test:
-    runs-on: warp-ubuntu-latest-x64-4x
+    runs-on: ubuntu-24.04
     needs: get-fuel-core-version
     steps:
       - uses: actions/checkout@v6
@@ -361,7 +361,7 @@ jobs:
           targets: "x86_64-unknown-linux-gnu, wasm32-unknown-unknown"
       - uses: Swatinem/rust-cache@v2
         with:
-          cache-provider: "warpbuild"
+          cache-provider: "github"
       - name: Install fuel-core for tests
         run: |
           curl -sSLf https://github.com/FuelLabs/fuel-core/releases/download/v${{ needs.get-fuel-core-version.outputs.fuel_core_version }}/fuel-core-${{ needs.get-fuel-core-version.outputs.fuel_core_version }}-x86_64-unknown-linux-gnu.tar.gz -L -o fuel-core.tar.gz
@@ -375,7 +375,7 @@ jobs:
           cargo run --locked --release --bin test -- --locked
 
   cargo-run-e2e-test-release:
-    runs-on: warp-ubuntu-latest-x64-4x
+    runs-on: ubuntu-24.04
     needs: get-fuel-core-version
     steps:
       - uses: actions/checkout@v6
@@ -386,7 +386,7 @@ jobs:
           targets: "x86_64-unknown-linux-gnu, wasm32-unknown-unknown"
       - uses: Swatinem/rust-cache@v2
         with:
-          cache-provider: "warpbuild"
+          cache-provider: "github"
       - name: Install fuel-core for tests
         run: |
           curl -sSLf https://github.com/FuelLabs/fuel-core/releases/download/v${{ needs.get-fuel-core-version.outputs.fuel_core_version }}/fuel-core-${{ needs.get-fuel-core-version.outputs.fuel_core_version }}-x86_64-unknown-linux-gnu.tar.gz -L -o fuel-core.tar.gz
@@ -401,7 +401,7 @@ jobs:
 
   # TODO: Remove this upon merging std tests with the rest of the E2E tests.
   cargo-test-lib-std:
-    runs-on: warp-ubuntu-latest-x64-8x
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       - name: Install toolchain
@@ -411,7 +411,7 @@ jobs:
           targets: "x86_64-unknown-linux-gnu, wasm32-unknown-unknown"
       - uses: Swatinem/rust-cache@v2
         with:
-          cache-provider: "warpbuild"
+          cache-provider: "github"
       - name: Build All Test Projects (Debug)
         run: cargo run --locked --release -p forc -- build --locked --path ./test/src/sdk-harness --output-directory ./test/src/sdk-harness/out
       - name: Run All SDK Tests (Debug)
@@ -446,7 +446,7 @@ jobs:
         run: cargo test --locked --release --manifest-path ./test/src/sdk-harness/Cargo.toml -- --nocapture
 
   forc-run-benchmarks:
-    runs-on: warp-ubuntu-latest-x64-4x
+    runs-on: ubuntu-24.04
     environment: fuel-sway-bot
     permissions:
       contents: write
@@ -458,7 +458,7 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@v2
         with:
-          cache-provider: "warpbuild"
+          cache-provider: "github"
       - name: Install Forc
         run: cargo install --locked --path ./forc
       - name: Run benchmarks
@@ -494,7 +494,7 @@ jobs:
           default_author: github_actions
 
   forc-unit-tests:
-    runs-on: warp-ubuntu-latest-x64-4x
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       - name: Install toolchain
@@ -503,7 +503,7 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@v2
         with:
-          cache-provider: "warpbuild"
+          cache-provider: "github"
       - name: Install Forc
         run: cargo install --locked --path ./forc
       - name: Forbid Std Unit Tests in sway-lib-std # All `std` tests must live in the in-language tests.
@@ -561,7 +561,7 @@ jobs:
 
   cargo-test-tools:
     name: Build and test various forc tools
-    runs-on: warp-ubuntu-latest-x64-4x
+    runs-on: ubuntu-24.04
     needs: get-fuel-core-version
     strategy:
       matrix:
@@ -581,7 +581,7 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          cache-provider: "warpbuild"
+          cache-provider: "github"
       - name: Install nextest
         uses: taiki-e/install-action@v2
         with:
@@ -690,9 +690,23 @@ jobs:
         pre-publish-check,
       ]
     if: github.event_name == 'release' && github.event.action == 'published'
-    runs-on: warp-ubuntu-latest-x64-2x # needs at least 100 gb hdd
+    runs-on: ubuntu-24.04 # needs a lot of disk; see "Free disk space"
 
     steps:
+      # Hosted runners ship ~14 GB free on /; this job needs much more.
+      # Drop preinstalled SDKs and tool caches this job does not use
+      # (frees roughly 30-40 GB). The tool cache dir itself stays, since
+      # setup actions such as actions-mdbook install into it.
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /usr/local/share/boost /usr/share/swift /usr/local/share/powershell \
+            /usr/local/share/chromium /usr/local/julia* /usr/lib/jvm /opt/microsoft /opt/google \
+            /opt/az /opt/pipx /usr/share/miniconda
+          sudo find /opt/hostedtoolcache -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          sudo docker system prune -af
+          df -h /
       - name: Checkout repository
         uses: actions/checkout@v6
 

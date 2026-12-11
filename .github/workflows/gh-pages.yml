@@ -21,8 +21,22 @@ permissions:
 
 jobs:
   deploy:
-    runs-on: warp-ubuntu-latest-x64-2x # needs at least 100 gb hdd
+    runs-on: ubuntu-24.04 # needs a lot of disk; see "Free disk space"
     steps:
+      # Hosted runners ship ~14 GB free on /; this job needs much more.
+      # Drop preinstalled SDKs and tool caches this job does not use
+      # (frees roughly 30-40 GB). The tool cache dir itself stays, since
+      # setup actions such as actions-mdbook install into it.
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /usr/local/share/boost /usr/share/swift /usr/local/share/powershell \
+            /usr/local/share/chromium /usr/local/julia* /usr/lib/jvm /opt/microsoft /opt/google \
+            /opt/az /opt/pipx /usr/share/miniconda
+          sudo find /opt/hostedtoolcache -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          sudo docker system prune -af
+          df -h /
       - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.version || github.ref }}
