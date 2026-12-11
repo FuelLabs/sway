@@ -706,7 +706,6 @@ jobs:
             /opt/az /opt/pipx /usr/share/miniconda
           sudo find /opt/hostedtoolcache -mindepth 1 -maxdepth 1 -exec rm -rf {} +
           sudo docker system prune -af
-          sudo swapoff -a && sudo rm -f /mnt/swapfile
           df -h /
       - name: Checkout repository
         uses: actions/checkout@v6
