@@ -442,6 +442,21 @@ impl PackageManifestFile {
         }
     }
 
+    /// Returns `true` if a `[patch]` table can apply to this package: this manifest has one, or a
+    /// `Forc.toml` in a directory above it has one.
+    ///
+    /// This check reads no member manifest of a workspace, so it costs much less than
+    /// [Self::nearest_workspace], which [Self::patches_in] needs to give the patches that apply.
+    pub(crate) fn may_have_patches(&self) -> bool {
+        let has_patch_table = |dir: &Path| {
+            std::fs::read_to_string(dir.join(constants::MANIFEST_FILE_NAME))
+                .ok()
+                .and_then(|contents| toml::from_str::<toml::Table>(&contents).ok())
+                .is_some_and(|manifest| manifest.contains_key("patch"))
+        };
+        self.patch.is_some() || self.dir().ancestors().skip(1).any(has_patch_table)
+    }
+
     /// Retrieve the listed patches for the given name from underlying `PackageManifest` if this is
     /// a standalone package.
     ///
@@ -520,28 +535,55 @@ impl PackageManifestFile {
 
     /// Returns the workspace manifest file if this `PackageManifestFile` is one of the members.
     pub fn workspace(&self) -> Result<Option<WorkspaceManifestFile>> {
+        match self.nearest_workspace()? {
+            Some(ws_manifest) if ws_manifest.is_member_path(self.dir())? => Ok(Some(ws_manifest)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Returns the nearest workspace manifest file in the directories above this package.
+    ///
+    /// This package is not always a member of that workspace, see [Self::workspace]. Each package
+    /// in the same parent directory gets the same result, so a caller can read the workspace, and
+    /// with it the manifest of each member, one time for them.
+    pub(crate) fn nearest_workspace(&self) -> Result<Option<WorkspaceManifestFile>> {
         let parent_dir = match self.dir().parent() {
             None => return Ok(None),
             Some(dir) => dir,
         };
-        let ws_manifest = match WorkspaceManifestFile::from_dir(parent_dir) {
-            Ok(manifest) => manifest,
+        match WorkspaceManifestFile::from_dir(parent_dir) {
+            Ok(manifest) => Ok(Some(manifest)),
             Err(e) => {
                 // Check if the error is missing workspace manifest file. Do not return that error if that
                 // is the case as we do not want to return error if this is a single project
                 // without a workspace.
                 if e.to_string().contains("could not find") {
-                    return Ok(None);
+                    Ok(None)
                 } else {
-                    return Err(e);
+                    Err(e)
                 }
             }
-        };
-        if ws_manifest.is_member_path(self.dir())? {
-            Ok(Some(ws_manifest))
-        } else {
-            Ok(None)
         }
+    }
+
+    /// The patch tables that apply to this package, each with its key: the tables of the
+    /// workspace if this package is a member of `nearest_workspace`, and the tables of this
+    /// manifest if it is not.
+    ///
+    /// `nearest_workspace` must be the result of [Self::nearest_workspace] for this package. The
+    /// result is the same as that of [Self::resolve_patches], without a second read of the
+    /// workspace.
+    pub(crate) fn patches_in(
+        &self,
+        nearest_workspace: Option<&WorkspaceManifestFile>,
+    ) -> Vec<(String, PatchMap)> {
+        let workspace = nearest_workspace
+            .filter(|workspace| workspace.is_member_path(self.dir()).unwrap_or(false));
+        let patches = match workspace {
+            Some(workspace) => workspace.patch.as_ref(),
+            None => self.patch.as_ref(),
+        };
+        patches.cloned().unwrap_or_default().into_iter().collect()
     }
 
     /// Returns an immutable reference to the project name that this manifest file describes.
@@ -893,56 +935,70 @@ impl std::ops::Deref for PackageManifestFile {
 /// - use `FORC_IMPLICIT_STD_GIT`, `FORC_IMPLICIT_STD_GIT_TAG` and/or `FORC_IMPLICIT_STD_GIT_BRANCH` to configure
 ///   the git repo of the std-lib.
 fn implicit_std_dep() -> Dependency {
-    if let Ok(path) = std::env::var("FORC_IMPLICIT_STD_PATH") {
+    let var = |name: &str| std::env::var(name).ok();
+    implicit_std_dep_for(
+        env!("CARGO_PKG_VERSION"),
+        ImplicitStdVars {
+            path: var("FORC_IMPLICIT_STD_PATH"),
+            git: var("FORC_IMPLICIT_STD_GIT"),
+            git_tag: var("FORC_IMPLICIT_STD_GIT_TAG"),
+            git_branch: var("FORC_IMPLICIT_STD_GIT_BRANCH"),
+        },
+    )
+}
+
+/// The values of the environment variables that configure the implicit `std` dependency.
+#[derive(Default)]
+struct ImplicitStdVars {
+    path: Option<String>,
+    git: Option<String>,
+    git_tag: Option<String>,
+    git_branch: Option<String>,
+}
+
+/// The definition for the implicit `std` dependency of the given `forc-pkg` version.
+fn implicit_std_dep_for(version: &str, vars: ImplicitStdVars) -> Dependency {
+    if let Some(path) = vars.path {
         return Dependency::Detailed(DependencyDetails {
             path: Some(path),
             ..Default::default()
         });
     }
 
-    let tag = std::env::var("FORC_IMPLICIT_STD_GIT_TAG").ok();
-    let branch = std::env::var("FORC_IMPLICIT_STD_GIT_BRANCH").ok();
-    let git_target = std::env::var("FORC_IMPLICIT_STD_GIT").ok();
+    let tag = vars.git_tag;
+    let branch = vars.git_branch;
+    let git_target = vars.git;
 
-    // If any of the git based std variables is set, we select the git version
-    // for std.
-    let det = if tag.is_some() || branch.is_some() || git_target.is_some() {
-        const SWAY_GIT_REPO_URL: &str = "https://github.com/fuellabs/sway";
-        // Here, we use the `forc-pkg` crate version formatted with the `v` prefix (e.g. "v1.2.3"),
-        // or the revision commit hash (e.g. "abcdefg").
-        //
-        // This git tag or revision is used during `PackageManifest` construction to pin the version of the
-        // implicit `std` dependency to the `forc-pkg` version.
-        //
-        // This is important to ensure that the version of `sway-core` that is baked into `forc-pkg` is
-        // compatible with the version of the `std` lib.
-        let tag = tag.unwrap_or_else(|| format!("v{}", env!("CARGO_PKG_VERSION")));
+    // The std-lib comes from the Sway git repository, at the tag of this `forc-pkg` version, unless
+    // the git based std variables select another repository, tag or branch.
+    const SWAY_GIT_REPO_URL: &str = "https://github.com/fuellabs/sway";
+    // Here, we use the `forc-pkg` crate version formatted with the `v` prefix (e.g. "v1.2.3"),
+    // or the revision commit hash (e.g. "abcdefg").
+    //
+    // This git tag or revision is used during `PackageManifest` construction to pin the version of the
+    // implicit `std` dependency to the `forc-pkg` version.
+    //
+    // This is important to ensure that the version of `sway-core` that is baked into `forc-pkg` is
+    // compatible with the version of the `std` lib.
+    let tag = tag.unwrap_or_else(|| format!("v{version}"));
 
-        // only use tag/rev if the branch is None
-        let tag = branch.as_ref().map_or_else(|| Some(tag), |_| None);
-        let mut det = DependencyDetails {
-            git: git_target.or_else(|| Some(SWAY_GIT_REPO_URL.to_string())),
-            tag,
-            branch,
-            ..Default::default()
-        };
+    // only use tag/rev if the branch is None
+    let tag = branch.as_ref().map_or_else(|| Some(tag), |_| None);
+    let mut det = DependencyDetails {
+        git: git_target.or_else(|| Some(SWAY_GIT_REPO_URL.to_string())),
+        tag,
+        branch,
+        ..Default::default()
+    };
 
-        if let Some((_, build_metadata)) = det.tag.as_ref().and_then(|tag| tag.split_once('+')) {
-            // Nightlies are in the format v<version>+nightly.<date>.<hash>
-            let rev = build_metadata.split('.').next_back().map(|r| r.to_string());
+    if let Some((_, build_metadata)) = det.tag.as_ref().and_then(|tag| tag.split_once('+')) {
+        // Nightlies are in the format v<version>+nightly.<date>.<hash>
+        let rev = build_metadata.split('.').next_back().map(|r| r.to_string());
 
-            // If some revision is available and parsed from the 'nightly' build metadata,
-            // we always prefer the revision over the tag.
-            det.tag = None;
-            det.rev = rev;
-        };
-        det
-    } else {
-        let current_version = env!("CARGO_PKG_VERSION").to_string();
-        DependencyDetails {
-            version: Some(current_version),
-            ..Default::default()
-        }
+        // If some revision is available and parsed from the 'nightly' build metadata,
+        // we always prefer the revision over the tag.
+        det.tag = None;
+        det.rev = rev;
     };
 
     Dependency::Detailed(det)
@@ -1166,37 +1222,71 @@ impl std::ops::Deref for WorkspaceManifestFile {
     }
 }
 
+/// Returns `true` if the `Forc.toml` at `path` is a match for a search for the package `pkg_name`.
+fn is_manifest_of_pkg(path: &Path, pkg_name: &str) -> bool {
+    use crate::source::reg::REG_DIR_NAME;
+    use sway_types::constants::STD;
+    const SWAY_STD_FOLDER: &str = "sway-lib-std";
+    let Some(name) = project_name_of(path) else {
+        return false;
+    };
+    // If the package is STD, make sure it is coming from correct folder.
+    // That is either sway-lib-std, by fetching the sway repo (for std added as git dependency)
+    // or from registry folder (for std added as a registry dependency).
+    let is_in_std_folder = || {
+        path.components()
+            .any(|comp| comp.as_os_str() == SWAY_STD_FOLDER || comp.as_os_str() == REG_DIR_NAME)
+    };
+    let is_name_match = name == pkg_name && (pkg_name != STD || is_in_std_folder());
+    // The full parse makes sure that the manifest is valid. It also prints the warnings of the
+    // manifest, so only a manifest with the correct name gets it. A repository can hold many
+    // manifests that the search does not look for.
+    is_name_match && PackageManifest::from_file(path).is_ok()
+}
+
+/// The project name in the `Forc.toml` at `path`, without the checks and the warnings of a full
+/// parse of the manifest.
+fn project_name_of(path: &Path) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Manifest {
+        project: Project,
+    }
+    #[derive(Deserialize)]
+    struct Project {
+        name: String,
+    }
+    let contents = std::fs::read_to_string(path).ok()?;
+    let manifest: Manifest = toml::from_str(&contents).ok()?;
+    Some(manifest.project.name)
+}
+
+/// The path of each `Forc.toml` within the given directory.
+fn manifest_files_within(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    walkdir::WalkDir::new(dir).into_iter().filter_map(|entry| {
+        entry
+            .ok()
+            .filter(|entry| entry.path().ends_with(constants::MANIFEST_FILE_NAME))
+            .map(|entry| entry.path().to_path_buf())
+    })
+}
+
 /// Attempt to find a `Forc.toml` with the given project name within the given directory.
 ///
 /// Returns the path to the package on success, or `None` in the case it could not be found.
 pub fn find_within(dir: &Path, pkg_name: &str) -> Option<PathBuf> {
-    use crate::source::reg::REG_DIR_NAME;
-    use sway_types::constants::STD;
-    const SWAY_STD_FOLDER: &str = "sway-lib-std";
-    walkdir::WalkDir::new(dir)
-        .into_iter()
-        .filter_map(|entry| {
-            entry
-                .ok()
-                .filter(|entry| entry.path().ends_with(constants::MANIFEST_FILE_NAME))
-        })
-        .find_map(|entry| {
-            let path = entry.path();
-            let manifest = PackageManifest::from_file(path).ok()?;
-            // If the package is STD, make sure it is coming from correct folder.
-            // That is either sway-lib-std, by fetching the sway repo (for std added as git dependency)
-            // or from registry folder (for std added as a registry dependency).
-            if (manifest.project.name == pkg_name && pkg_name != STD)
-                || (manifest.project.name == STD
-                    && path.components().any(|comp| {
-                        comp.as_os_str() == SWAY_STD_FOLDER || comp.as_os_str() == REG_DIR_NAME
-                    }))
-            {
-                Some(path.to_path_buf())
-            } else {
-                None
-            }
-        })
+    manifest_files_within(dir).find(|path| is_manifest_of_pkg(path, pkg_name))
+}
+
+/// Returns `true` if a search for the package `pkg_name` within `dir` has exactly one match, and
+/// that match is the package in the directory `pkg_dir`.
+///
+/// When this holds, [find_within] gives the package in `pkg_dir` for each copy of `dir`.
+pub fn is_only_match_within(dir: &Path, pkg_name: &str, pkg_dir: &Path) -> bool {
+    let mut matches = manifest_files_within(dir).filter(|path| is_manifest_of_pkg(path, pkg_name));
+    let (Some(first), None) = (matches.next(), matches.next()) else {
+        return false;
+    };
+    first.parent() == Some(pkg_dir)
 }
 
 /// The same as [find_within], but returns the package's project directory.
@@ -1819,5 +1909,198 @@ mod tests {
             err.to_string(),
             format!("Dependency \"lib_contract\" collides with project name.")
         )
+    }
+
+    #[test]
+    fn only_match_within() {
+        fn write_pkg(dir: &Path, name: &str) {
+            std::fs::create_dir_all(dir).unwrap();
+            let manifest = format!(
+                "[project]\nauthors = [\"forc\"]\nentry = \"lib.sw\"\nlicense = \"Apache-2.0\"\nname = \"{name}\"\n"
+            );
+            std::fs::write(dir.join("Forc.toml"), manifest).unwrap();
+        }
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        write_pkg(&root.join("one"), "one");
+        write_pkg(&root.join("two"), "two");
+        write_pkg(&root.join("nested/two"), "two");
+
+        // One package has the name, and it is the package in the given directory.
+        assert!(is_only_match_within(&root, "one", &root.join("one")));
+        // One package has the name, and it is in a different directory.
+        assert!(!is_only_match_within(&root, "one", &root.join("two")));
+        // Two packages have the name.
+        assert!(!is_only_match_within(&root, "two", &root.join("two")));
+        assert!(!is_only_match_within(
+            &root,
+            "two",
+            &root.join("nested/two")
+        ));
+        // No package has the name.
+        assert!(!is_only_match_within(&root, "three", &root.join("one")));
+
+        // The standard library in its folder is a match for its own name only.
+        write_pkg(&root.join("sway-lib-std"), "std");
+        write_pkg(&root.join("other/std"), "std");
+        assert!(is_only_match_within(&root, "one", &root.join("one")));
+        assert_eq!(find_within(&root, "three"), None);
+        assert_eq!(
+            find_within(&root, "std"),
+            Some(root.join("sway-lib-std/Forc.toml"))
+        );
+    }
+
+    #[test]
+    fn project_name_of_a_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Forc.toml");
+        // A key that the manifest does not know has no effect on the name.
+        std::fs::write(&path, "[project]\nname = \"one\"\nunknown-key = 1\n").unwrap();
+        assert_eq!(project_name_of(&path).as_deref(), Some("one"));
+        // A workspace manifest has no project name.
+        std::fs::write(&path, "[workspace]\nmembers = []\n").unwrap();
+        assert_eq!(project_name_of(&path), None);
+        assert_eq!(project_name_of(&dir.path().join("none.toml")), None);
+    }
+
+    fn std_details(version: &str, vars: ImplicitStdVars) -> DependencyDetails {
+        match implicit_std_dep_for(version, vars) {
+            Dependency::Detailed(details) => details,
+            Dependency::Simple(version) => panic!("expected a detailed dependency: {version}"),
+        }
+    }
+
+    #[test]
+    fn implicit_std_is_the_sway_repo_at_the_tag_of_the_version() {
+        let details = std_details("0.72.1", ImplicitStdVars::default());
+        assert_eq!(
+            details,
+            DependencyDetails {
+                git: Some("https://github.com/fuellabs/sway".to_string()),
+                tag: Some("v0.72.1".to_string()),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn implicit_std_of_a_nightly_is_the_revision_of_the_build() {
+        let details = std_details("0.72.1+nightly.20261201.0a1b2c3d4e", Default::default());
+        assert_eq!(
+            details,
+            DependencyDetails {
+                git: Some("https://github.com/fuellabs/sway".to_string()),
+                rev: Some("0a1b2c3d4e".to_string()),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn implicit_std_follows_the_environment_variables() {
+        // A path has priority over each git variable.
+        let details = std_details(
+            "0.72.1",
+            ImplicitStdVars {
+                path: Some("../sway-lib-std".to_string()),
+                git: Some("https://example.com/mirror".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            details,
+            DependencyDetails {
+                path: Some("../sway-lib-std".to_string()),
+                ..Default::default()
+            }
+        );
+
+        // A different repository keeps the tag of the version, and a tag variable replaces it.
+        let mirror = || Some("https://example.com/mirror".to_string());
+        let details = std_details(
+            "0.72.1",
+            ImplicitStdVars {
+                git: mirror(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            (details.git, details.tag),
+            (mirror(), Some("v0.72.1".to_string()))
+        );
+        let details = std_details(
+            "0.72.1",
+            ImplicitStdVars {
+                git_tag: Some("v0.70.0".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(details.tag.as_deref(), Some("v0.70.0"));
+
+        // A branch replaces the tag.
+        let details = std_details(
+            "0.72.1",
+            ImplicitStdVars {
+                git_tag: Some("v0.70.0".to_string()),
+                git_branch: Some("master".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            (details.branch.as_deref(), details.tag, details.rev),
+            (Some("master"), None, None)
+        );
+    }
+
+    #[test]
+    fn may_have_patches_looks_at_the_manifest_and_at_the_directories_above() {
+        fn write_pkg(dir: &Path, patch: &str) {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            let manifest = format!(
+                "[project]\nauthors = [\"forc\"]\nentry = \"lib.sw\"\nlicense = \"Apache-2.0\"\n\
+                 name = \"{}\"\nimplicit-std = false\n{patch}",
+                dir.file_name().unwrap().to_str().unwrap()
+            );
+            std::fs::write(dir.join("Forc.toml"), manifest).unwrap();
+            std::fs::write(dir.join("src/lib.sw"), "library;\n").unwrap();
+        }
+        let patch = "\n[patch.'https://example.com/repo']\ndep = { path = \"../dep\" }\n";
+        let root = tempfile::tempdir().unwrap();
+
+        write_pkg(&root.path().join("plain/one"), "");
+        let one = PackageManifestFile::from_dir(root.path().join("plain/one")).unwrap();
+        assert!(!one.may_have_patches());
+
+        write_pkg(&root.path().join("own/two"), patch);
+        let two = PackageManifestFile::from_dir(root.path().join("own/two")).unwrap();
+        assert!(two.may_have_patches());
+
+        write_pkg(&root.path().join("ws/three"), "");
+        let workspace = format!("[workspace]\nmembers = [\"three\"]\n{patch}");
+        std::fs::write(root.path().join("ws/Forc.toml"), workspace).unwrap();
+        let three = PackageManifestFile::from_dir(root.path().join("ws/three")).unwrap();
+        assert!(three.may_have_patches());
+
+        // A member gets the patches of its workspace. A package in the same directory that is
+        // not a member gets the patches of its own manifest.
+        let own_patch = "\n[patch.'https://example.com/own']\ndep = { path = \"../dep\" }\n";
+        write_pkg(&root.path().join("ws/four"), own_patch);
+        let four = PackageManifestFile::from_dir(root.path().join("ws/four")).unwrap();
+        let keys = |manifest: &PackageManifestFile| -> Vec<String> {
+            let nearest_workspace = manifest.nearest_workspace().unwrap();
+            assert!(nearest_workspace.is_some());
+            let patches = manifest.patches_in(nearest_workspace.as_ref());
+            patches.into_iter().map(|(key, _)| key).collect()
+        };
+        assert_eq!(keys(&three), ["https://example.com/repo"]);
+        assert_eq!(keys(&four), ["https://example.com/own"]);
+        let resolved: Vec<_> = four
+            .resolve_patches()
+            .unwrap()
+            .map(|(key, _)| key)
+            .collect();
+        assert_eq!(resolved, keys(&four));
+        assert_eq!(one.patches_in(None), vec![]);
     }
 }
