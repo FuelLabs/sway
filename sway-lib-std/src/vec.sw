@@ -151,6 +151,19 @@ pub struct Vec<T> {
     len: u64,
 }
 
+impl<T> From<raw_slice> for Vec<T> {
+    /// Copies the whole elements of a raw slice into a new vector.
+    ///
+    /// Trailing bytes are discarded. Use `Vec::<T>::try_from_raw_slice(slice)`
+    /// to check that the slice contains only whole elements.
+    fn from(slice: raw_slice) -> Self {
+        Self {
+            buf: RawVec::from(slice),
+            len: slice.len::<T>(),
+        }
+    }
+}
+
 impl<T> Vec<T> {
     /// Constructs a new, empty `Vec<T>`.
     ///
@@ -789,6 +802,24 @@ impl<T> Vec<T> {
         Some(self.buf.ptr.add::<T>(self.len - 1).read::<T>())
     }
 
+    /// Copies the contents of a raw slice into a new vector.
+    ///
+    /// Returns `None` if the byte length is not a multiple of the size of `T`,
+    /// or if `T` is a zero-sized type. An empty slice produces an empty vector
+    /// for any nonzero-sized `T`.
+    ///
+    /// The caller must ensure that the slice contains valid in-memory values of `T`.
+    pub fn try_from_raw_slice(slice: raw_slice) -> Option<Self> {
+        const SIZE_OF_T: u64 = __size_of::<T>();
+        if SIZE_OF_T == 0
+            || slice.number_of_bytes() % SIZE_OF_T != 0
+        {
+            return None;
+        }
+
+        Some(Vec::from(slice))
+    }
+
     /// Constructs a new `Vec<T>` that takes the ownership of the `slice`.
     ///
     /// # Additional Information
@@ -800,7 +831,7 @@ impl<T> Vec<T> {
     /// Violating the above restrictions results in an undefined behavior.
     ///
     /// To create a new `Vec<T>` from a `raw_slice` that copies the slice content
-    /// and does not take the ownership, use `Vec<T>::from(raw_slice)`.
+    /// and checks its byte length, use `Vec::<T>::try_from_raw_slice(slice)`.
     ///
     /// If the `slice` size in bytes is not a multiple of `__size_of::<T>` the length
     /// and the capacity of the vector will be the maximum number of elements of
@@ -846,15 +877,6 @@ impl<T> Vec<T> {
 impl<T> AsRawSlice for Vec<T> {
     fn as_raw_slice(self) -> raw_slice {
         raw_slice::from_parts::<T>(self.buf.ptr, self.len)
-    }
-}
-
-impl<T> From<raw_slice> for Vec<T> {
-    fn from(slice: raw_slice) -> Self {
-        Self {
-            buf: RawVec::from(slice),
-            len: slice.len::<T>(),
-        }
     }
 }
 
