@@ -13,6 +13,11 @@ mod member;
 pub mod path;
 pub mod reg;
 
+/// Held by each test that changes the `HOME` variable and by each test that reads the user `.forc`
+/// directory, so that a test never sees the temporary home directory of another test.
+#[cfg(test)]
+pub(crate) static HOME_DIR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use self::git::Url;
 use crate::manifest::GenericManifestFile;
 use crate::{
@@ -355,6 +360,27 @@ impl Source {
             Source::Ipfs(source) => Ok(Pinned::Ipfs(f(source, ctx, manifests)?)),
             Source::Registry(source) => Ok(Pinned::Registry(f(source, ctx, manifests)?)),
         }
+    }
+
+    /// Pin the package of `ctx` to the git commit of `sibling`, a fetched package from the same
+    /// repository.
+    ///
+    /// Also updates the manifest map with a path to the local copy of the pkg.
+    pub(crate) fn pin_git_with_sibling(
+        pinned: git::Pinned,
+        sibling: &str,
+        ctx: PinCtx,
+        manifests: &mut ManifestMap,
+    ) -> Result<Pinned> {
+        let id = PinnedId::new(ctx.name(), &Pinned::Git(pinned.clone()));
+        if let hash_map::Entry::Vacant(entry) = manifests.entry(id) {
+            // The checkout of the sibling holds the same files, so a copy saves a fetch and works
+            // offline. If the copy fails, `fetch` gets the commit from the remote.
+            let _ = git::checkout_from_sibling(ctx.name(), sibling, &pinned);
+            let repo_path = git::commit_path(ctx.name(), &pinned.source.repo, &pinned.commit_hash);
+            entry.insert(pinned.fetch(ctx, &repo_path)?);
+        }
+        Ok(Pinned::Git(pinned))
     }
 }
 
