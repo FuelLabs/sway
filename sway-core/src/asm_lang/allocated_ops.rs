@@ -699,13 +699,7 @@ impl AllocatedOp {
             {
                 8
             }
-            AllocatedInstruction::AddrDataId(_, data_id) => {
-                if data_section.addr_is_far(data_id) {
-                    8
-                } else {
-                    4
-                }
-            }
+            AllocatedInstruction::AddrDataId(_, data_id) if data_section.addr_is_far(data_id) => 8,
             AllocatedInstruction::ConfigurablesOffsetPlaceholder => 8,
             AllocatedInstruction::DataSectionOffsetPlaceholder => 8,
             AllocatedInstruction::BLOB(count) => count.value() as u64 * 4,

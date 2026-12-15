@@ -14,7 +14,8 @@ on:
         type: string
 
 env:
-  RUST_VERSION: 1.93.0
+  # Must be the same as the `channel` in `rust-toolchain.toml`.
+  RUST_VERSION: 1.95.0
 
 permissions:
   contents: write
@@ -98,6 +99,11 @@ jobs:
             # Post-split plugins release independently. Pin the compatibility
             # set recorded for Sway v0.71.2 in FuelLabs/forc releases.toml.
             cargo install --locked --debug --git https://github.com/FuelLabs/forc --tag forc-client-0.71.3 forc-client
+            cargo install --locked --debug --git https://github.com/FuelLabs/forc --tag forc-crypto-0.71.1 forc-crypto
+            cargo install --locked --debug --git https://github.com/FuelLabs/forc --tag forc-node-0.71.3 forc-node
+          elif [[ "$DOCS_TAG" == v0.72.1 ]]; then
+            # The compatibility set recorded for Sway v0.72.1 in FuelLabs/forc releases.toml.
+            cargo install --locked --debug --git https://github.com/FuelLabs/forc --tag forc-client-0.71.6 forc-client
             cargo install --locked --debug --git https://github.com/FuelLabs/forc --tag forc-crypto-0.71.1 forc-crypto
             cargo install --locked --debug --git https://github.com/FuelLabs/forc --tag forc-node-0.71.3 forc-node
           else

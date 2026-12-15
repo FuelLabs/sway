@@ -32,10 +32,10 @@ This section is for developing the Sway compiler and toolchain. For developing c
 
 ### Dependencies
 
-Sway is built in Rust. To begin, install the Rust toolchain following instructions at <https://www.rust-lang.org/tools/install>. Then configure your Rust toolchain to use Rust `stable`:
+Sway is built in Rust. To begin, install the Rust toolchain following instructions at <https://www.rust-lang.org/tools/install>. The Rust version that Sway is built with is set in [`rust-toolchain.toml`](rust-toolchain.toml). `rustup` uses that version whenever you run `cargo` in the repository. To install it, run in the repository:
 
 ```sh
-rustup default stable
+rustup toolchain install
 ```
 
 If not already done, add the Cargo bin directory to your `PATH` by adding the following line to `~/.profile` and restarting the shell session.
