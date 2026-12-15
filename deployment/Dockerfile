@@ -1,5 +1,6 @@
 # Stage 1: Build
-FROM lukemathwalker/cargo-chef:latest-rust-1.87 as chef
+# The Rust version must be the same as the `channel` in `rust-toolchain.toml`.
+FROM lukemathwalker/cargo-chef:latest-rust-1.95.0 as chef
 WORKDIR /build/
 # hadolint ignore=DL3008
 RUN apt-get update && \

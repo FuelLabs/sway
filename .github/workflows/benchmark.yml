@@ -27,7 +27,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      # Installs the toolchain of `rust-toolchain.toml`.
+      - name: Install toolchain
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           cache-provider: "github"

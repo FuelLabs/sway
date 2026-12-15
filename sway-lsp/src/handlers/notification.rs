@@ -153,11 +153,9 @@ pub(crate) fn handle_did_change_watched_files(
                 let uri = sync_workspace.workspace_to_temp_url(&event.uri)?;
 
                 match event.typ {
-                    FileChangeType::CHANGED => {
-                        if event.uri.to_string().contains("Forc.toml") {
-                            sync_workspace.sync_manifest()?;
-                            // TODO: Recompile the project | see https://github.com/FuelLabs/sway/issues/7103
-                        }
+                    FileChangeType::CHANGED if event.uri.to_string().contains("Forc.toml") => {
+                        sync_workspace.sync_manifest()?;
+                        // TODO: Recompile the project | see https://github.com/FuelLabs/sway/issues/7103
                     }
                     FileChangeType::DELETED => {
                         state.pid_locked_files.remove_dirty_flag(&event.uri)?;
