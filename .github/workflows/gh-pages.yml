@@ -1,17 +1,25 @@
 name: github pages
 
+# The documentation of a release is not published when its tag is pushed.
+# Its command reference needs the Forc plugins that are compatible with the
+# release, and those are released only after the release itself. So, once
+# they are, add their tags to the "Install Forc plugins" step and run this
+# workflow manually for the release tag.
 on:
   push:
     branches:
       - master
-    tags:
-      - v*
   workflow_dispatch:
     inputs:
       version:
-        description: "Release tag to backfill (for example, v0.70.2); leave empty to publish master"
+        description: "Release tag to publish (for example, v0.70.2); leave empty to publish master"
         required: false
         type: string
+      latest:
+        description: "Point `latest` at this release; select only for the newest release"
+        required: false
+        type: boolean
+        default: false
 
 env:
   # Must be the same as the `channel` in `rust-toolchain.toml`.
@@ -46,7 +54,12 @@ jobs:
         id: docs_target
         env:
           REQUESTED_VERSION: ${{ inputs.version }}
+          SET_LATEST: ${{ inputs.latest }}
         run: |
+          if [[ "$SET_LATEST" == true && -z "$REQUESTED_VERSION" ]]; then
+            echo "\`latest\` can only point at a release; set the version input as well." >&2
+            exit 1
+          fi
           if [[ -n "$REQUESTED_VERSION" ]]; then
             checked_out_tag="$(git describe --tags --exact-match)"
             if [[ "$checked_out_tag" != "$REQUESTED_VERSION" ]]; then
@@ -223,7 +236,7 @@ jobs:
         if: steps.docs_target.outputs.tag != ''
 
       - name: Create latest HTML redirect file
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags')
+        if: inputs.latest && steps.docs_target.outputs.tag != ''
         run: |
           mkdir ./latest
           cat > ./latest/index.html <<EOF
@@ -239,4 +252,4 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_dir: ./latest/
           destination_dir: ./latest/
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags')
+        if: inputs.latest && steps.docs_target.outputs.tag != ''
