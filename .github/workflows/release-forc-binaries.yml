@@ -1,0 +1,166 @@
+name: Release forc binaries
+
+# Builds the forc binaries of a release and uploads them to it.
+#
+# The CI workflow calls this when a release is published. It can also be run
+# manually for an existing release, to add its binaries or to replace them,
+# for example when this workflow failed for it.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Tag of the release (for example, v0.73.1)"
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag of the release (for example, v0.73.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release-forc-binaries:
+    name: Build and upload forc binaries to release
+    runs-on: ${{ matrix.job.os }}
+    permissions:
+      contents: write
+    strategy:
+      matrix:
+        job:
+          - os: ubuntu-24.04
+            platform: linux
+            target: x86_64-unknown-linux-gnu
+            arch: amd64
+            svm_target_platform: linux-amd64
+            cross_image: x86_64-linux-gnu
+          - os: ubuntu-24.04
+            platform: linux
+            target: aarch64-unknown-linux-gnu
+            arch: arm64
+            svm_target_platform: linux-aarch64
+            cross_image: aarch64-linux-gnu
+          - os: macos-latest
+            platform: darwin
+            target: x86_64-apple-darwin
+            arch: amd64
+            svm_target_platform: macosx-amd64
+          - os: macos-latest
+            platform: darwin
+            target: aarch64-apple-darwin
+            arch: arm64
+            svm_target_platform: macosx-aarch64
+    steps:
+      # Fails before the long build if there is no release to upload to.
+      - name: Check that the release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release view "$TAG" --repo "${{ github.repository }}" --json tagName
+
+      - name: Checkout sources
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      # The binaries are built with the Rust version of the release,
+      # which can differ from the one on the branch this workflow runs from.
+      - name: Read the Rust version of the release
+        id: rust_version
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          version="$(sed -n 's/^channel *= *"\(.*\)".*/\1/p' rust-toolchain.toml)"
+          if [[ -z "$version" ]]; then
+            echo "No \`channel\` found in the rust-toolchain.toml of $TAG" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Setup cross build environment
+        uses: FuelLabs/sway-nightly-binaries/.github/actions/setup-cross-build@0f842ee1f5c50f9260f0e6d09367b415dc572af8
+        with:
+          target: ${{ matrix.job.target }}
+          cross_image: ${{ matrix.job.cross_image }}
+          os: ${{ matrix.job.os }}
+          rust_version: ${{ steps.rust_version.outputs.version }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          key: "${{ matrix.job.target }}"
+
+      - name: Prepare RocksDB build env
+        if: runner.os == 'Linux'
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang llvm-dev libclang-dev pkg-config
+
+          # ensure bindgen loads the freshly installed libclang runtime
+          echo "LIBCLANG_PATH=$(llvm-config --libdir)" >> "$GITHUB_ENV"
+
+          # ensure bindgen resolves standard headers on the runner
+          echo "BINDGEN_EXTRA_CLANG_ARGS=--sysroot=/usr" >> "$GITHUB_ENV"
+
+      - name: Install cross
+        uses: baptiste0928/cargo-install@v3
+        with:
+          crate: cross
+          version: "0.2.5"
+          cache-key: "${{ matrix.job.target }}"
+
+      - name: Build forc binaries
+        run: cross build --profile=release --target ${{ matrix.job.target }} --bins
+
+      - name: Strip release binaries x86_64-linux-gnu
+        if: matrix.job.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          for BINARY in forc forc-fmt forc-lsp forc-debug forc-doc forc-tx forc-migrate; do
+            strip "target/${{ matrix.job.target }}/release/$BINARY"
+          done
+      - name: Strip release binaries aarch64-linux-gnu
+        if: matrix.job.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          for BINARY in forc forc-fmt forc-lsp forc-debug forc-doc forc-tx forc-migrate; do
+            docker run --rm -v \
+            "$PWD/target:/target:Z" \
+            ghcr.io/cross-rs/${{ matrix.job.target }}:main \
+            aarch64-linux-gnu-strip \
+            /target/${{ matrix.job.target }}/release/$BINARY
+          done
+      - name: Strip release binaries mac
+        if: matrix.job.platform == 'darwin'
+        run: |
+          for BINARY in forc forc-fmt forc-lsp forc-debug forc-doc forc-tx forc-migrate; do
+            strip -x "target/${{ matrix.job.target }}/release/$BINARY"
+          done
+
+      - name: Prep Assets
+        id: prep_assets
+        env:
+          PLATFORM_NAME: ${{ matrix.job.platform }}
+          TARGET: ${{ matrix.job.target }}
+          ARCH: ${{ matrix.job.arch }}
+        run: |
+          ZIP_FILE_NAME=forc-binaries-${{ env.PLATFORM_NAME }}_${{ env.ARCH }}.tar.gz
+          echo "ZIP_FILE_NAME=$ZIP_FILE_NAME" >> $GITHUB_ENV
+          mkdir -pv ./forc-binaries
+          for BINARY in forc forc-fmt forc-lsp forc-debug forc-doc forc-tx forc-migrate; do
+            cp "target/${{ matrix.job.target }}/release/$BINARY" ./forc-binaries
+          done
+          tar -czvf $ZIP_FILE_NAME ./forc-binaries
+
+      # `--clobber` replaces an asset of the same name, so a run can be repeated.
+      - name: Upload forc binaries to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release upload "$TAG" "./$ZIP_FILE_NAME" --clobber --repo "${{ github.repository }}"
