@@ -15,7 +15,7 @@ pub fn contract_id(command: ContractIdCommand) -> Result<()> {
     // specified under `[contract-dependencies]`). Considering this, we have a
     // simple check to ensure that we only accept salt when working on a single
     // package. In the future, we can consider relaxing this to allow for
-    // specifying a salt for workspacs, as long as there is only one
+    // specifying a salt for workspaces, as long as there is only one
     // root contract member in the package graph.
     if command.salt.salt.is_some() && build_plan.member_nodes().count() > 1 {
         bail!(
