@@ -119,6 +119,11 @@ jobs:
             cargo install --locked --debug --git https://github.com/FuelLabs/forc --tag forc-client-0.71.6 forc-client
             cargo install --locked --debug --git https://github.com/FuelLabs/forc --tag forc-crypto-0.71.1 forc-crypto
             cargo install --locked --debug --git https://github.com/FuelLabs/forc --tag forc-node-0.71.3 forc-node
+          elif [[ "$DOCS_TAG" == v0.73.1 ]]; then
+            # The compatibility set recorded for Sway v0.73.1 in FuelLabs/forc releases.toml.
+            cargo install --locked --debug --git https://github.com/FuelLabs/forc --tag forc-client-0.71.7 forc-client
+            cargo install --locked --debug --git https://github.com/FuelLabs/forc --tag forc-crypto-0.71.2 forc-crypto
+            cargo install --locked --debug --git https://github.com/FuelLabs/forc --tag forc-node-0.71.4 forc-node
           else
             echo "No independent Forc plugin compatibility set is recorded for $DOCS_TAG" >&2
             echo "Add exact plugin tags before publishing this release's command reference." >&2
