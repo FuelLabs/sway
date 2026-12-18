@@ -1,7 +1,7 @@
 use crate::ops::forc_check;
 use clap::Parser;
 use forc_pkg::source::IPFSNode;
-use forc_util::{forc_result_bail, ForcResult};
+use forc_util::{forc_result_bail, print_infos, print_on_failure, print_warnings, ForcResult};
 use sway_core::{BuildTarget, Engines};
 
 forc_util::cli_examples! {
@@ -55,8 +55,29 @@ pub struct Command {
 
 pub(crate) fn exec(command: Command) -> ForcResult<()> {
     let engines = Engines::default();
-    let res = forc_check::check(command, &engines)?;
-    if res.0.is_none() {
+    let terse = command.terse_mode;
+    let mut failed = false;
+    for package in forc_check::check_packages(command, &engines)? {
+        let (errors, warnings, infos) = package.handler.consume();
+        // Type checking can recover from errors and still produce a typed program.
+        match package.program {
+            Some(program) if errors.is_empty() => {
+                print_infos(engines.se(), terse, &infos);
+                print_warnings(
+                    engines.se(),
+                    terse,
+                    &package.name,
+                    &warnings,
+                    &program.kind.tree_type(),
+                );
+            }
+            _ => {
+                print_on_failure(engines.se(), terse, &infos, &warnings, &errors, false);
+                failed = true;
+            }
+        }
+    }
+    if failed {
         forc_result_bail!("unable to type check");
     }
     Ok(())
