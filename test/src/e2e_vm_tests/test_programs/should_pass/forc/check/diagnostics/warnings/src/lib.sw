@@ -1,0 +1,3 @@
+library;
+#[test]
+fn checkValue() {}

@@ -1,0 +1,5 @@
+cmds = [
+    "forc check --path {root}/warnings --disable-tests",
+    "forc check --path {root}/warnings",
+    "forc check --path {root}/missing_main",
+]

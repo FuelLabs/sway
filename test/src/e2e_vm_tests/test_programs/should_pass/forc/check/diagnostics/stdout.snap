@@ -1,0 +1,30 @@
+---
+source: test/src/snapshot/mod.rs
+---
+> forc check --path test/src/e2e_vm_tests/test_programs/should_pass/forc/check/diagnostics/warnings --disable-tests
+exit status: 0
+output:
+
+> forc check --path test/src/e2e_vm_tests/test_programs/should_pass/forc/check/diagnostics/warnings
+exit status: 0
+output:
+warning
+ --> test/src/e2e_vm_tests/test_programs/should_pass/forc/check/diagnostics/warnings/src/lib.sw:3:4
+  |
+1 | library;
+2 | #[test]
+3 | fn checkValue() {}
+  |    ---------- Function name "checkValue" is not idiomatic. Function names should be snake_case, like "check_value".
+  |
+____
+
+  Compiled library "warnings" with 1 warning.
+
+> forc check --path test/src/e2e_vm_tests/test_programs/should_pass/forc/check/diagnostics/missing_main
+exit status: 1
+output:
+error: Script declaration contains no main function. Scripts require a main function.
+____
+
+  Aborting due to 1 error.
+error: unable to type check

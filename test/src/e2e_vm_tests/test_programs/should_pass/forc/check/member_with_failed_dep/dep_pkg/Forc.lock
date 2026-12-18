@@ -1,0 +1,3 @@
+[[package]]
+name = "dep_pkg"
+source = "member"
