@@ -39,6 +39,10 @@ pub struct BlockContent {
     pub args: Vec<Value>,
     /// CFG predecessors
     pub preds: FxHashSet<Block>,
+    /// Function that computes the `requires` condition of this block.
+    /// It receives the arguments of this block and returns `bool`.
+    /// The condition is never assumed to be true, and never executed.
+    pub requires: Option<Function>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, DebugWithContext)]
@@ -102,6 +106,7 @@ impl Block {
             instructions: vec![],
             args: vec![],
             preds: FxHashSet::default(),
+            requires: None,
         };
         Block(context.blocks.insert(content))
     }
@@ -115,6 +120,16 @@ impl Block {
     /// Get the parent function for this block.
     pub fn get_function(&self, context: &Context) -> Function {
         context.blocks[self.0].function
+    }
+
+    /// Function that computes the `requires` condition of this block, if any.
+    pub fn get_requires(&self, context: &Context) -> Option<Function> {
+        context.blocks[self.0].requires
+    }
+
+    /// Set, or clear, the function that computes the `requires` condition of this block.
+    pub fn set_requires(&self, context: &mut Context, requires: Option<Function>) {
+        context.blocks[self.0].requires = requires;
     }
 
     /// True if `self` is the entry block of its [Function].

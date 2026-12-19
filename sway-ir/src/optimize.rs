@@ -29,6 +29,8 @@ pub mod dce;
 pub use dce::*;
 pub mod inline;
 pub use inline::*;
+pub mod inline_with_contracts;
+pub use inline_with_contracts::*;
 pub mod mem2reg;
 pub use mem2reg::*;
 pub mod memcpyopt;

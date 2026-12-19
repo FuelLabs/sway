@@ -603,7 +603,16 @@ pub fn item_fn_to_function_declaration(
         attributes,
         name: item_fn.fn_signature.name,
         visibility: pub_token_opt_to_visibility(item_fn.fn_signature.visibility),
-        body: braced_code_block_contents_to_code_block(context, handler, engines, item_fn.body)?,
+        body: {
+            let mut b =
+                braced_code_block_contents_to_code_block(context, handler, engines, item_fn.body)?;
+            if let Some(r) = item_fn.requires_opt {
+                b.requires = Some(Box::new(braced_code_block_contents_to_code_block(
+                    context, handler, engines, r,
+                )?));
+            }
+            b
+        },
         parameters: fn_args_to_function_parameters(
             context,
             handler,
@@ -1720,6 +1729,7 @@ fn braced_code_block_contents_to_code_block(
     Ok(CodeBlock {
         contents,
         whole_block_span,
+        requires: None,
     })
 }
 
@@ -2419,6 +2429,7 @@ fn expr_func_app_to_expression_kind(
             let arg_ident = BaseIdent::new_no_span(arg_id.to_string());
 
             let block = CodeBlock {
+                requires: None,
                 contents: vec![
                     // let arg = arguments[0];
                     statement_let_to_ast_nodes_unfold(
@@ -3704,6 +3715,7 @@ fn if_expr_to_expression(
                             kind: ExpressionKind::CodeBlock(CodeBlock {
                                 contents: vec![],
                                 whole_block_span: else_block_span.clone(),
+                                requires: None,
                             }),
                             span: else_block_span.clone(),
                         },
@@ -3758,6 +3770,7 @@ fn match_expr_to_expression(
 
     Ok(Expression {
         kind: ExpressionKind::CodeBlock(CodeBlock {
+            requires: None,
             contents: vec![
                 AstNode {
                     content: AstNodeContent::Declaration(Declaration::VariableDeclaration(
@@ -3951,6 +3964,7 @@ fn for_expr_to_expression(
                                 span: Span::dummy(),
                             }],
                             whole_block_span: Span::dummy(),
+                            requires: None,
                         }),
                         span: Span::dummy(),
                     }),
@@ -3975,6 +3989,7 @@ fn for_expr_to_expression(
 
     let desugared = Expression {
         kind: ExpressionKind::CodeBlock(CodeBlock {
+            requires: None,
             contents: vec![
                 AstNode {
                     content: AstNodeContent::Declaration(Declaration::VariableDeclaration(

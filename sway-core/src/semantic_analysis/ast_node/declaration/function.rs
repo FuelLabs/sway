@@ -303,6 +303,14 @@ impl ty::TyFunctionDecl {
 
                 let body = ty::TyCodeBlock::type_check(handler, ctx.by_ref(), body, true)
                     .unwrap_or_else(|_err| ty::TyCodeBlock::default());
+                let mut body = body;
+                if let Some(req) = body_requires(fn_decl) {
+                    let bool_ty = ctx.engines.te().id_of_bool();
+                    let mut rctx = ctx.by_ref().with_type_annotation(bool_ty);
+                    if let Ok(r) = ty::TyCodeBlock::type_check(handler, rctx.by_ref(), req, true) {
+                        body.requires = Some(Box::new(r));
+                    }
+                }
 
                 ty_fn_decl.body = body;
                 ty_fn_decl.is_type_check_finalized = true;
@@ -472,4 +480,8 @@ fn test_function_selector_behavior() {
         .expect("test failure");
 
     assert_eq!(selector_text, "bar(str[5],u32)".to_string());
+}
+
+fn body_requires(fn_decl: &FunctionDeclaration) -> Option<&crate::language::parsed::CodeBlock> {
+    fn_decl.body.requires.as_deref()
 }

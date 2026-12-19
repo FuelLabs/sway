@@ -28,6 +28,9 @@ impl ty::TyCodeBlock {
                 Ok(())
             },
         );
+        if let Some(r) = code_block.requires.as_ref() {
+            Self::collect(handler, engines, ctx, r)?;
+        }
         Ok(())
     }
 
@@ -51,6 +54,7 @@ impl ty::TyCodeBlock {
                         Ok(ty::TyCodeBlock {
                             contents: evaluated_contents,
                             whole_block_span: code_block.whole_block_span.clone(),
+                            requires: None,
                         })
                     })?;
 
@@ -100,6 +104,7 @@ impl ty::TyCodeBlock {
                 Ok(ty::TyCodeBlock {
                     contents: evaluated_contents,
                     whole_block_span: code_block.whole_block_span.clone(),
+                    requires: None,
                 })
             })
     }
@@ -180,6 +185,9 @@ impl TypeCheckAnalysis for ty::TyCodeBlock {
         for node in self.contents.iter() {
             node.type_check_analyze(handler, ctx)?;
         }
+        if let Some(r) = self.requires.as_ref() {
+            r.type_check_analyze(handler, ctx)?;
+        }
         Ok(())
     }
 }
@@ -191,12 +199,16 @@ impl TypeCheckFinalization for ty::TyCodeBlock {
         ctx: &mut TypeCheckFinalizationContext,
     ) -> Result<HasChanges, ErrorEmitted> {
         handler.scope(|handler| {
-            Ok(self
+            let mut c = self
                 .contents
                 .iter_mut()
                 .fold(HasChanges::No, |has_changes, node| {
                     has_changes | node.type_check_finalize(handler, ctx).unwrap_or_default()
-                }))
+                });
+            if let Some(r) = self.requires.as_mut() {
+                c |= r.type_check_finalize(handler, ctx).unwrap_or_default();
+            }
+            Ok(c)
         })
     }
 }

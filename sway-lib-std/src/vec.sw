@@ -334,7 +334,7 @@ impl<T> Vec<T> {
 
         // Read from `ptr`
         Some(ptr.read::<T>())
-    }
+    } requires { index < self.len() }
 
     /// Fetches the element stored at `index` without bounds checking.
     fn get_unchecked(self, index: u64) -> T {

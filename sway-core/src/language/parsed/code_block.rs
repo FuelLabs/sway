@@ -9,6 +9,7 @@ use sway_types::{span::Span, Spanned};
 pub struct CodeBlock {
     pub contents: Vec<AstNode>,
     pub(crate) whole_block_span: Span,
+    pub requires: Option<Box<CodeBlock>>,
 }
 
 impl EqWithEngines for CodeBlock {}

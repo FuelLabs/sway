@@ -448,6 +448,9 @@ impl ResolveSymbols for CodeBlock {
         for expr in self.contents.iter_mut() {
             expr.resolve_symbols(handler, ctx.by_ref())
         }
+        if let Some(r) = self.requires.as_mut() {
+            r.resolve_symbols(handler, ctx.by_ref())
+        }
     }
 }
 

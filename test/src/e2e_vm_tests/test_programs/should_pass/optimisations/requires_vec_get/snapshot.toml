@@ -1,0 +1,4 @@
+cmds = [
+    "echo `get_with_proof` must have only the comparison of its own `if`. `get_no_proof` must have the bounds check.",
+    "forc build --path {root} --release --ir final | filter-fn {name} get_with_proof,get_no_proof",
+]

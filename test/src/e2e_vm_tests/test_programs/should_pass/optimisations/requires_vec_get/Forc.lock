@@ -1,0 +1,8 @@
+[[package]]
+name = "requires_vec_get"
+source = "member"
+dependencies = ["std"]
+
+[[package]]
+name = "std"
+source = "path+from-root-5DB2D2CD65015CE9"

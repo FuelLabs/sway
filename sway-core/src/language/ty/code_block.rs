@@ -11,6 +11,7 @@ use sway_types::Span;
 pub struct TyCodeBlock {
     pub contents: Vec<TyAstNode>,
     pub(crate) whole_block_span: Span,
+    pub requires: Option<Box<TyCodeBlock>>,
 }
 
 impl TyCodeBlock {
@@ -31,6 +32,7 @@ impl Default for TyCodeBlock {
         Self {
             contents: Default::default(),
             whole_block_span: Span::dummy(),
+            requires: None,
         }
     }
 }
@@ -39,19 +41,33 @@ impl EqWithEngines for TyCodeBlock {}
 impl PartialEqWithEngines for TyCodeBlock {
     fn eq(&self, other: &Self, ctx: &PartialEqWithEnginesContext) -> bool {
         self.contents.eq(&other.contents, ctx)
+            && match (&self.requires, &other.requires) {
+                (Some(a), Some(b)) => a.eq(b, ctx),
+                (None, None) => true,
+                _ => false,
+            }
     }
 }
 
 impl HashWithEngines for TyCodeBlock {
     fn hash<H: Hasher>(&self, state: &mut H, engines: &Engines) {
-        let TyCodeBlock { contents, .. } = self;
+        let TyCodeBlock {
+            contents, requires, ..
+        } = self;
         contents.hash(state, engines);
+        if let Some(r) = requires {
+            r.hash(state, engines);
+        }
     }
 }
 
 impl SubstTypes for TyCodeBlock {
     fn subst_inner(&mut self, ctx: &SubstTypesContext) -> HasChanges {
-        self.contents.subst(ctx)
+        let mut c = self.contents.subst(ctx);
+        if let Some(r) = self.requires.as_mut() {
+            c |= r.subst(ctx);
+        }
+        c
     }
 }
 
@@ -69,6 +85,11 @@ impl ReplaceDecls for TyCodeBlock {
                     has_changes |= r;
                 }
             }
+            if let Some(r) = self.requires.as_mut() {
+                if let Ok(x) = r.replace_decls(decl_mapping, handler, ctx) {
+                    has_changes |= x;
+                }
+            }
             Ok(has_changes)
         })
     }
@@ -80,9 +101,13 @@ impl UpdateConstantExpression for TyCodeBlock {
         engines: &Engines,
         implementing_type: &TyDecl,
     ) -> HasChanges {
-        self.contents.iter_mut().fold(HasChanges::No, |acc, x| {
+        let mut c = self.contents.iter_mut().fold(HasChanges::No, |acc, x| {
             acc | x.update_constant_expression(engines, implementing_type)
-        })
+        });
+        if let Some(r) = self.requires.as_mut() {
+            c |= r.update_constant_expression(engines, implementing_type);
+        }
+        c
     }
 }
 
@@ -97,6 +122,9 @@ impl MaterializeConstGenerics for TyCodeBlock {
         let mut has_changes = HasChanges::No;
         for x in self.contents.iter_mut() {
             has_changes |= x.materialize_const_generics(engines, handler, name, value)?;
+        }
+        if let Some(r) = self.requires.as_mut() {
+            has_changes |= r.materialize_const_generics(engines, handler, name, value)?;
         }
         Ok(has_changes)
     }
