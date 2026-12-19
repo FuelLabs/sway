@@ -117,6 +117,11 @@ pub fn fn_inline(
                 return false;
             }
 
+            // Functions with a `requires` are only inlined by `inline-with-contracts`.
+            if callee.get_entry_block(ctx).get_requires(ctx).is_some() {
+                return false;
+            }
+
             let attributed_inline = metadata_to_inline(ctx, callee.get_metadata(ctx));
             match attributed_inline {
                 Some(Inline::Always) => {

@@ -106,6 +106,7 @@ impl Instantiate {
         ty::TyExpression {
             expression: ty::TyExpressionVariant::CodeBlock(ty::TyCodeBlock {
                 whole_block_span: self.dummy_span(),
+                requires: None,
                 contents: vec![ty::TyAstNode {
                     content: ty::TyAstNodeContent::Expression(ty::TyExpression {
                         return_type: ret_expr.return_type,
@@ -143,6 +144,7 @@ impl Instantiate {
         ty::TyExpression {
             expression: ty::TyExpressionVariant::CodeBlock(ty::TyCodeBlock {
                 whole_block_span: self.dummy_span(),
+                requires: None,
                 contents: vec![ty::TyAstNode {
                     content: ty::TyAstNodeContent::Expression(ty::TyExpression {
                         return_type: ret_expr.return_type,

@@ -437,6 +437,9 @@ fn grow_called_function_used_globals_set(
     if called_set.insert(caller) {
         // We haven't seen caller before.  Iterate for all that it calls.
         let mut callees = HashSet::new();
+        if let Some(req) = caller.get_entry_block(context).get_requires(context) {
+            callees.insert(req);
+        }
         for (_block, value) in caller.instruction_iter(context) {
             let inst = value.get_instruction(context).unwrap();
             match &inst.op {

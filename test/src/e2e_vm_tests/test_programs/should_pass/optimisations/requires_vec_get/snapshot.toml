@@ -1,0 +1,4 @@
+cmds = [
+    "echo `guarded` and `sum_loop` must have no bounds check. In all the others it must stay.",
+    "forc build --path {root} --release --ir final | filter-fn {name} guarded,sum_loop,off_by_one,pop_between,other_vec,other_index,get",
+]

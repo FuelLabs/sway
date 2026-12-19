@@ -48,6 +48,7 @@ impl New {
                 },
                 span: insert_span,
             },
+            requires_opt: None,
         }
     }
 }

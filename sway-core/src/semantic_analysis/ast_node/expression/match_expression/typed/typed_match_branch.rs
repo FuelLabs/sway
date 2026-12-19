@@ -207,6 +207,7 @@ impl ty::TyMatchBranch {
                 expression: ty::TyExpressionVariant::CodeBlock(ty::TyCodeBlock {
                     contents: code_block_contents,
                     whole_block_span: sway_types::Span::dummy(),
+                    requires: None,
                 }),
                 return_type: typed_result_return_type,
                 span: typed_result_span,
@@ -710,6 +711,7 @@ fn instantiate_branch_condition_result_var_declarations_and_matched_or_variant_i
                         then: Box::new(ty::TyExpression {
                             expression: ty::TyExpressionVariant::CodeBlock(ty::TyCodeBlock {
                                 whole_block_span: instantiate.dummy_span(),
+                                requires: None,
                                 contents: code_block_contents,
                             }),
                             return_type: tuple_type,

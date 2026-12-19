@@ -124,6 +124,47 @@ impl CompiledFunctionCache {
                 .map_err(|mut x| x.pop().unwrap())?
                 .unwrap();
 
+                if let Some(req) = decl.body.requires.as_ref() {
+                    let req_name = Ident::new(Span::from_string(format!(
+                        "{}_requires_{}",
+                        decl.name,
+                        context.get_unique_symbol_id()
+                    )));
+                    let bool_ty = engines.te().id_of_bool();
+                    let mut req_decl = ty::TyFunctionDecl {
+                        type_parameters: Vec::new(),
+                        name: req_name,
+                        parameters: decl.parameters.clone(),
+                        ..decl.clone()
+                    };
+                    req_decl.body = (**req).clone();
+                    req_decl.body.requires = None;
+                    req_decl.return_type.type_id = bool_ty;
+                    let req_func = compile::compile_function(
+                        engines,
+                        context,
+                        md_mgr,
+                        module,
+                        &req_decl,
+                        &decl.name,
+                        FnCompiler::fn_abi_errors_display(decl, engines),
+                        logged_types_map,
+                        messages_types_map,
+                        panic_occurrences,
+                        panicking_call_occurrences,
+                        panicking_fn_cache,
+                        false,
+                        false,
+                        None,
+                        self,
+                    )
+                    .map_err(|mut x| x.pop().unwrap())?
+                    .unwrap();
+                    new_func
+                        .get_entry_block(context)
+                        .set_requires(context, Some(req_func));
+                }
+
                 self.cache.insert(fn_key, new_func);
 
                 new_func

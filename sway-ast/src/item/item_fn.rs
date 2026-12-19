@@ -4,6 +4,7 @@ use crate::priv_prelude::*;
 pub struct ItemFn {
     pub fn_signature: FnSignature,
     pub body: Braces<CodeBlockContents>,
+    pub requires_opt: Option<Braces<CodeBlockContents>>,
 }
 
 impl Spanned for ItemFn {

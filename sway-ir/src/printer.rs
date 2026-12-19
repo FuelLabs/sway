@@ -550,7 +550,18 @@ fn block_to_doc(
                     })
                     .collect(),
             )
-            .append(Doc::Text(":".to_string())),
+            .append(Doc::Text(match block_content.requires {
+                Some(req) => format!(
+                    " requires {}({}):",
+                    req.get_name(context),
+                    block
+                        .arg_iter(context)
+                        .map(|a| namer.name(context, a))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                None => ":".to_string(),
+            })),
         ),
     )
     .append(Doc::List(
