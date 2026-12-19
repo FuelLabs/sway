@@ -1,413 +1,123 @@
 ---
 source: test/src/snapshot/mod.rs
 ---
-`guarded` and `sum_loop` must have no bounds check. In all the others it must stay.
+`get_with_proof` must have only the comparison of its own `if`. `get_no_proof` must
+have the bounds check.
 
-> forc build --path test/src/e2e_vm_tests/test_programs/should_pass/optimisations/requires_vec_get --release --ir final | filter-fn requires_vec_get guarded,sum_loop,off_by_one,pop_between,other_vec,other_index,get
+> forc build --path test/src/e2e_vm_tests/test_programs/should_pass/optimisations/requires_vec_get --release --ir final | filter-fn requires_vec_get get_with_proof,get_no_proof
 
-fn guarded_25(mut v: __ptr { { ptr, u64 }, u64 }, mut i: u64, mut __ret_value: __ptr { u64, ( () | u64 ) }) -> () {
-    local { u64, ( () | u64 ) } __anon_0
+fn get_with_proof_25(mut v: __ptr { { ptr, u64 }, u64 }, mut i: u64, mut __ret_value: __ptr { u64, ( () | u64 ) }) -> () {
     local { u64, ( () | u64 ) } __anon_1
-    local { u64, ( () | u64 ) } __tmp_block_arg
     local { { ptr, u64 }, u64 } self_
     local { { ptr, u64 }, u64 } self_0
     local { { ptr, u64 }, u64 } v_
 
     entry(mut v: __ptr { { ptr, u64 }, u64 }, mut i: u64, mut __ret_value: __ptr { u64, ( () | u64 ) }):
-    v168v1 = get_local __ptr { { ptr, u64 }, u64 }, v_
-    mem_copy_val v168v1, v
-    v170v1 = get_local __ptr { { ptr, u64 }, u64 }, self_
-    mem_copy_val v170v1, v168v1
-    v172v1 = const u64 1
-    v173v1 = get_elem_ptr v170v1, __ptr u64, v172v1
-    v174v1 = load v173v1
-    v175v1 = cmp lt i v174v1
-    cbr v175v1, block0(), block1()
+    v124v1 = get_local __ptr { { ptr, u64 }, u64 }, v_
+    mem_copy_val v124v1, v
+    v126v1 = get_local __ptr { { ptr, u64 }, u64 }, self_
+    mem_copy_val v126v1, v124v1
+    v128v1 = const u64 1
+    v129v1 = get_elem_ptr v126v1, __ptr u64, v128v1
+    v130v1 = load v129v1
+    v131v1 = cmp lt i v130v1
+    cbr v131v1, block0(), block1()
 
     block0():
-    v177v1 = get_local __ptr { { ptr, u64 }, u64 }, self_0
-    mem_copy_val v177v1, v168v1
-    v179v1 = const u64 0
-    v180v1 = get_elem_ptr v177v1, __ptr { ptr, u64 }, v179v1
-    v181v1 = const u64 0
-    v182v1 = get_elem_ptr v180v1, __ptr ptr, v181v1
-    v183v1 = load v182v1
-    v184v1 = const u64 8
-    v185v1 = mul v184v1, i
-    v186v1 = add v183v1, v185v1
-    v187v1 = get_local __ptr { u64, ( () | u64 ) }, __anon_1
-    v188v1 = const u64 0
-    v189v1 = get_elem_ptr v187v1, __ptr u64, v188v1
-    v190v1 = const u64 1
-    store v190v1 to v189v1
-    v192v1 = asm(ptr: v186v1, val) -> u64 val {
+    v133v1 = get_local __ptr { { ptr, u64 }, u64 }, self_0
+    mem_copy_val v133v1, v124v1
+    v135v1 = const u64 0
+    v136v1 = get_elem_ptr v133v1, __ptr { ptr, u64 }, v135v1
+    v137v1 = const u64 0
+    v138v1 = get_elem_ptr v136v1, __ptr ptr, v137v1
+    v139v1 = load v138v1
+    v140v1 = const u64 8
+    v141v1 = mul v140v1, i
+    v142v1 = add v139v1, v141v1
+    v143v1 = get_local __ptr { u64, ( () | u64 ) }, __anon_1
+    v144v1 = const u64 0
+    v145v1 = get_elem_ptr v143v1, __ptr u64, v144v1
+    v146v1 = const u64 1
+    store v146v1 to v145v1
+    v148v1 = asm(ptr: v142v1, val) -> u64 val {
         lw     val ptr i0
     }
-    v193v1 = const u64 1
+    v149v1 = const u64 1
+    v150v1 = const u64 1
+    v151v1 = get_elem_ptr v143v1, __ptr u64, v149v1, v150v1
+    store v148v1 to v151v1
+    mem_copy_val __ret_value, v143v1
+    v154v1 = const unit ()
+    ret () v154v1
+
+    block1():
+    v156v1 = const u64 0
+    revert v156v1
+}
+
+
+fn get_no_proof_32(mut v: __ptr { { ptr, u64 }, u64 }, mut i: u64, mut __ret_value: __ptr { u64, ( () | u64 ) }) -> () {
+    local { u64, ( () | u64 ) } __anon_0
+    local { u64, ( () | u64 ) } __anon_1
+    local { u64, ( () | u64 ) } __tmp_block_arg
+    local { { ptr, u64 }, u64 } self_
+    local { { ptr, u64 }, u64 } v_
+
+    entry(mut v: __ptr { { ptr, u64 }, u64 }, mut i: u64, mut __ret_value: __ptr { u64, ( () | u64 ) }):
+    v163v1 = get_local __ptr { { ptr, u64 }, u64 }, v_
+    mem_copy_val v163v1, v
+    v165v1 = get_local __ptr { { ptr, u64 }, u64 }, self_
+    mem_copy_val v165v1, v163v1
+    v167v1 = const u64 1
+    v168v1 = get_elem_ptr v165v1, __ptr u64, v167v1
+    v169v1 = load v168v1
+    v170v1 = cmp lt v169v1 i
+    cbr v170v1, get_28_le_29_block1(v170v1), get_28_le_29_block0()
+
+    get_28_le_29_block0():
+    v172v1 = cmp eq v169v1 i
+    br get_28_le_29_block1(v172v1)
+
+    get_28_le_29_block1(mut v161v1: bool):
+    cbr v161v1, get_28_block0(), get_28_block1()
+
+    get_28_block0():
+    v175v1 = get_local __ptr { u64, ( () | u64 ) }, __anon_0
+    v176v1 = const u64 0
+    v177v1 = get_elem_ptr v175v1, __ptr u64, v176v1
+    v178v1 = const u64 0
+    store v178v1 to v177v1
+    v180v1 = get_local __ptr { u64, ( () | u64 ) }, __tmp_block_arg
+    mem_copy_val v180v1, v175v1
+    br block0(v180v1)
+
+    get_28_block1():
+    v183v1 = const u64 0
+    v184v1 = get_elem_ptr v165v1, __ptr { ptr, u64 }, v183v1
+    v185v1 = const u64 0
+    v186v1 = get_elem_ptr v184v1, __ptr ptr, v185v1
+    v187v1 = load v186v1
+    v188v1 = const u64 8
+    v189v1 = mul v188v1, i
+    v190v1 = add v187v1, v189v1
+    v191v1 = get_local __ptr { u64, ( () | u64 ) }, __anon_1
+    v192v1 = const u64 0
+    v193v1 = get_elem_ptr v191v1, __ptr u64, v192v1
     v194v1 = const u64 1
-    v195v1 = get_elem_ptr v187v1, __ptr u64, v193v1, v194v1
-    store v192v1 to v195v1
-    v197v1 = get_local __ptr { u64, ( () | u64 ) }, __tmp_block_arg
-    mem_copy_val v197v1, v187v1
-    br block2(v197v1)
-
-    block1():
-    v200v1 = get_local __ptr { u64, ( () | u64 ) }, __anon_0
-    v201v1 = const u64 0
-    v202v1 = get_elem_ptr v200v1, __ptr u64, v201v1
-    v203v1 = const u64 0
-    store v203v1 to v202v1
-    v205v1 = get_local __ptr { u64, ( () | u64 ) }, __tmp_block_arg
-    mem_copy_val v205v1, v200v1
-    br block2(v205v1)
-
-    block2(mut v167v1: __ptr { u64, ( () | u64 ) }):
-    mem_copy_val __ret_value, v167v1
-    v209v1 = const unit ()
-    ret () v209v1
-}
-
-
-pub fn get_28(mut self: __ptr { { ptr, u64 }, u64 }, mut index: u64, mut __ret_value: __ptr { u64, ( () | u64 ) }) -> () {
-    local { u64, ( () | u64 ) } __anon_0
-    local { u64, ( () | u64 ) } __anon_1
-    local { { ptr, u64 }, u64 } self_
-
-    entry(mut self: __ptr { { ptr, u64 }, u64 }, mut index: u64, mut __ret_value: __ptr { u64, ( () | u64 ) }):
-    v215v1 = get_local __ptr { { ptr, u64 }, u64 }, self_
-    mem_copy_val v215v1, self
-    v217v1 = const u64 1
-    v218v1 = get_elem_ptr v215v1, __ptr u64, v217v1
-    v219v1 = load v218v1
-    v220v1 = cmp lt v219v1 index
-    cbr v220v1, le_29_block1(v220v1), le_29_block0()
-
-    le_29_block0():
-    v222v1 = cmp eq v219v1 index
-    br le_29_block1(v222v1)
-
-    le_29_block1(mut v214v1: bool):
-    cbr v214v1, block0(), block1()
-
-    block0():
-    v225v1 = get_local __ptr { u64, ( () | u64 ) }, __anon_0
-    v226v1 = const u64 0
-    v227v1 = get_elem_ptr v225v1, __ptr u64, v226v1
-    v228v1 = const u64 0
-    store v228v1 to v227v1
-    mem_copy_val __ret_value, v225v1
-    v231v1 = const unit ()
-    ret () v231v1
-
-    block1():
-    v233v1 = const u64 0
-    v234v1 = get_elem_ptr v215v1, __ptr { ptr, u64 }, v233v1
-    v235v1 = const u64 0
-    v236v1 = get_elem_ptr v234v1, __ptr ptr, v235v1
-    v237v1 = load v236v1
-    v238v1 = const u64 8
-    v239v1 = mul v238v1, index
-    v240v1 = add v237v1, v239v1
-    v241v1 = get_local __ptr { u64, ( () | u64 ) }, __anon_1
-    v242v1 = const u64 0
-    v243v1 = get_elem_ptr v241v1, __ptr u64, v242v1
-    v244v1 = const u64 1
-    store v244v1 to v243v1
-    v246v1 = asm(ptr: v240v1, val) -> u64 val {
+    store v194v1 to v193v1
+    v196v1 = asm(ptr: v190v1, val) -> u64 val {
         lw     val ptr i0
     }
-    v247v1 = const u64 1
-    v248v1 = const u64 1
-    v249v1 = get_elem_ptr v241v1, __ptr u64, v247v1, v248v1
-    store v246v1 to v249v1
-    mem_copy_val __ret_value, v241v1
-    v252v1 = const unit ()
-    ret () v252v1
-}
+    v197v1 = const u64 1
+    v198v1 = const u64 1
+    v199v1 = get_elem_ptr v191v1, __ptr u64, v197v1, v198v1
+    store v196v1 to v199v1
+    v201v1 = get_local __ptr { u64, ( () | u64 ) }, __tmp_block_arg
+    mem_copy_val v201v1, v191v1
+    br block0(v201v1)
 
-
-fn sum_loop_32(mut v: __ptr { { ptr, u64 }, u64 }) -> u64 {
-    local { u64, ( () | u64 ) } __anon_1
-    local { u64, ( () | u64 ) } __matched_value_4
-    local { { ptr, u64 }, u64 } self_
-    local { { ptr, u64 }, u64 } self_0
-    local { u64, ( () | u64 ) } self_1
-    local { { ptr, u64 }, u64 } v_
-
-    entry(mut v: __ptr { { ptr, u64 }, u64 }):
-    v257v1 = get_local __ptr { { ptr, u64 }, u64 }, v_
-    mem_copy_val v257v1, v
-    v259v1 = const u64 0
-    v260v1 = const u64 0
-    br while(v259v1, v260v1)
-
-    while(mut v255v1: u64, mut v256v1: u64):
-    v262v1 = get_local __ptr { { ptr, u64 }, u64 }, self_
-    mem_copy_val v262v1, v257v1
-    v264v1 = const u64 1
-    v265v1 = get_elem_ptr v262v1, __ptr u64, v264v1
-    v266v1 = load v265v1
-    v267v1 = cmp lt v255v1 v266v1
-    cbr v267v1, while_body(), end_while()
-
-    while_body():
-    v269v1 = get_local __ptr { { ptr, u64 }, u64 }, self_0
-    mem_copy_val v269v1, v257v1
-    v271v1 = const u64 0
-    v272v1 = get_elem_ptr v269v1, __ptr { ptr, u64 }, v271v1
-    v273v1 = const u64 0
-    v274v1 = get_elem_ptr v272v1, __ptr ptr, v273v1
-    v275v1 = load v274v1
-    v276v1 = const u64 8
-    v277v1 = mul v276v1, v255v1
-    v278v1 = add v275v1, v277v1
-    v279v1 = get_local __ptr { u64, ( () | u64 ) }, __anon_1
-    v280v1 = const u64 0
-    v281v1 = get_elem_ptr v279v1, __ptr u64, v280v1
-    v282v1 = const u64 1
-    store v282v1 to v281v1
-    v284v1 = asm(ptr: v278v1, val) -> u64 val {
-        lw     val ptr i0
-    }
-    v285v1 = const u64 1
-    v286v1 = const u64 1
-    v287v1 = get_elem_ptr v279v1, __ptr u64, v285v1, v286v1
-    store v284v1 to v287v1
-    v289v1 = get_local __ptr { u64, ( () | u64 ) }, self_1
-    mem_copy_val v289v1, v279v1
-    v291v1 = get_local __ptr { u64, ( () | u64 ) }, __matched_value_4
-    mem_copy_val v291v1, v289v1
-    v293v1 = const u64 0
-    v294v1 = get_elem_ptr v291v1, __ptr u64, v293v1
-    v295v1 = load v294v1
-    v296v1 = const u64 1
-    v297v1 = cmp eq v295v1 v296v1
-    cbr v297v1, unwrap_33_block0(), unwrap_33_block1()
-
-    unwrap_33_block0():
-    v299v1 = const u64 1
-    v300v1 = const u64 1
-    v301v1 = get_elem_ptr v291v1, __ptr u64, v299v1, v300v1
-    v302v1 = load v301v1
-    v303v1 = add v256v1, v302v1
-    v304v1 = const u64 1
-    v305v1 = add v255v1, v304v1
-    br while(v305v1, v303v1)
-
-    unwrap_33_block1():
-    v307v1 = const u64 0
-    revert v307v1
-
-    end_while():
-    ret u64 v256v1
-}
-
-
-fn unguarded_35(mut v: __ptr { { ptr, u64 }, u64 }, mut i: u64, mut __ret_value: __ptr { u64, ( () | u64 ) }) -> () {
-    local { u64, ( () | u64 ) } __ret_val
-
-    entry(mut v: __ptr { { ptr, u64 }, u64 }, mut i: u64, mut __ret_value: __ptr { u64, ( () | u64 ) }):
-    v313v1 = get_local __ptr { u64, ( () | u64 ) }, __ret_val
-    v314v1 = call get_28(v, i, v313v1)
-    mem_copy_val __ret_value, v313v1
-    v316v1 = const unit ()
-    ret () v316v1
-}
-
-
-fn off_by_one_36(mut v: __ptr { { ptr, u64 }, u64 }, mut i: u64, mut __ret_value: __ptr { u64, ( () | u64 ) }) -> () {
-    local { { ptr, u64 }, u64 } v_
-
-    entry(mut v: __ptr { { ptr, u64 }, u64 }, mut i: u64, mut __ret_value: __ptr { u64, ( () | u64 ) }):
-    v322v1 = get_local __ptr { { ptr, u64 }, u64 }, v_
-    mem_copy_val v322v1, v
-    v324v1 = const u64 1
-    v325v1 = get_elem_ptr v, __ptr u64, v324v1
-    v326v1 = load v325v1
-    v327v1 = cmp lt i v326v1
-    cbr v327v1, le_29_block1(v327v1), le_29_block0()
-
-    le_29_block0():
-    v329v1 = cmp eq i v326v1
-    br le_29_block1(v329v1)
-
-    le_29_block1(mut v321v1: bool):
-    cbr v321v1, block0(), block1()
-
-    block0():
-    v332v1 = call get_28(v322v1, i, __ret_value)
-    br block2()
-
-    block1():
-    v334v1 = const u64 0
-    v335v1 = get_elem_ptr __ret_value, __ptr u64, v334v1
-    v336v1 = const u64 0
-    store v336v1 to v335v1
-    br block2()
-
-    block2():
-    v339v1 = const unit ()
-    ret () v339v1
-}
-
-
-fn pop_between_37(mut v: __ptr { { ptr, u64 }, u64 }, mut i: u64, mut __ret_value: __ptr { u64, ( () | u64 ) }) -> () {
-    local { u64, ( () | u64 ) } _
-    local { u64, ( () | u64 ) } __anon_0
-    local { u64, ( () | u64 ) } __anon_00
-    local { u64, ( () | u64 ) } __anon_1
-    local { u64, ( () | u64 ) } __ret_val
-    local { { ptr, u64 }, u64 } __tmp_arg
-    local { u64, ( () | u64 ) } __tmp_block_arg
-    local { u64, ( () | u64 ) } __tmp_block_arg0
-    local { { ptr, u64 }, u64 } self_
-    local { { ptr, u64 }, u64 } v_
-    local mut { { ptr, u64 }, u64 } v__
-
-    entry(mut v: __ptr { { ptr, u64 }, u64 }, mut i: u64, mut __ret_value: __ptr { u64, ( () | u64 ) }):
-    v346v1 = get_local __ptr { { ptr, u64 }, u64 }, v_
-    mem_copy_val v346v1, v
-    v348v1 = get_local __ptr { { ptr, u64 }, u64 }, v__
-    mem_copy_val v348v1, v346v1
-    v350v1 = get_local __ptr { { ptr, u64 }, u64 }, self_
-    mem_copy_val v350v1, v348v1
-    v352v1 = const u64 1
-    v353v1 = get_elem_ptr v350v1, __ptr u64, v352v1
-    v354v1 = load v353v1
-    v355v1 = cmp lt i v354v1
-    cbr v355v1, block0(), block1()
-
-    block0():
-    v357v1 = const u64 1
-    v358v1 = get_elem_ptr v348v1, __ptr u64, v357v1
-    v359v1 = load v358v1
-    v360v1 = const u64 0
-    v361v1 = cmp eq v359v1 v360v1
-    cbr v361v1, pop_38_block0(), pop_38_block1()
-
-    pop_38_block0():
-    v363v1 = get_local __ptr { u64, ( () | u64 ) }, __anon_00
-    v364v1 = const u64 0
-    v365v1 = get_elem_ptr v363v1, __ptr u64, v364v1
-    v366v1 = const u64 0
-    store v366v1 to v365v1
-    v368v1 = get_local __ptr { u64, ( () | u64 ) }, __tmp_block_arg
-    mem_copy_val v368v1, v363v1
-    br block5(v368v1)
-
-    pop_38_block1():
-    v371v1 = load v358v1
-    v372v1 = const u64 1
-    v373v1 = sub v371v1, v372v1
-    store v373v1 to v358v1
-    v375v1 = get_local __ptr { u64, ( () | u64 ) }, __anon_1
-    v376v1 = const u64 0
-    v377v1 = get_elem_ptr v375v1, __ptr u64, v376v1
-    v378v1 = const u64 1
-    store v378v1 to v377v1
-    v380v1 = const u64 0
-    v381v1 = get_elem_ptr v348v1, __ptr { ptr, u64 }, v380v1
-    v382v1 = const u64 0
-    v383v1 = get_elem_ptr v381v1, __ptr ptr, v382v1
-    v384v1 = load v383v1
-    v385v1 = load v358v1
-    v386v1 = const u64 8
-    v387v1 = mul v386v1, v385v1
-    v388v1 = add v384v1, v387v1
-    v389v1 = asm(ptr: v388v1, val) -> u64 val {
-        lw     val ptr i0
-    }
-    v390v1 = const u64 1
-    v391v1 = const u64 1
-    v392v1 = get_elem_ptr v375v1, __ptr u64, v390v1, v391v1
-    store v389v1 to v392v1
-    v394v1 = get_local __ptr { u64, ( () | u64 ) }, __tmp_block_arg
-    mem_copy_val v394v1, v375v1
-    br block5(v394v1)
-
-    block5(mut v344v1: __ptr { u64, ( () | u64 ) }):
-    v397v1 = get_local __ptr { u64, ( () | u64 ) }, _
-    mem_copy_val v397v1, v344v1
-    v399v1 = get_local __ptr { { ptr, u64 }, u64 }, __tmp_arg
-    mem_copy_val v399v1, v348v1
-    v401v1 = get_local __ptr { u64, ( () | u64 ) }, __ret_val
-    v402v1 = call get_28(v399v1, i, v401v1)
-    v403v1 = get_local __ptr { u64, ( () | u64 ) }, __tmp_block_arg0
-    mem_copy_val v403v1, v401v1
-    br block2(v403v1)
-
-    block1():
-    v406v1 = get_local __ptr { u64, ( () | u64 ) }, __anon_0
-    v407v1 = const u64 0
-    v408v1 = get_elem_ptr v406v1, __ptr u64, v407v1
-    v409v1 = const u64 0
-    store v409v1 to v408v1
-    v411v1 = get_local __ptr { u64, ( () | u64 ) }, __tmp_block_arg0
-    mem_copy_val v411v1, v406v1
-    br block2(v411v1)
-
-    block2(mut v345v1: __ptr { u64, ( () | u64 ) }):
-    mem_copy_val __ret_value, v345v1
-    v415v1 = const unit ()
-    ret () v415v1
-}
-
-
-fn other_vec_40(mut v: __ptr { { ptr, u64 }, u64 }, mut w: __ptr { { ptr, u64 }, u64 }, mut i: u64, mut __ret_value: __ptr { u64, ( () | u64 ) }) -> () {
-    local { { ptr, u64 }, u64 } w_
-
-    entry(mut v: __ptr { { ptr, u64 }, u64 }, mut w: __ptr { { ptr, u64 }, u64 }, mut i: u64, mut __ret_value: __ptr { u64, ( () | u64 ) }):
-    v421v1 = get_local __ptr { { ptr, u64 }, u64 }, w_
-    mem_copy_val v421v1, w
-    v423v1 = const u64 1
-    v424v1 = get_elem_ptr v, __ptr u64, v423v1
-    v425v1 = load v424v1
-    v426v1 = cmp lt i v425v1
-    cbr v426v1, block0(), block1()
-
-    block0():
-    v428v1 = call get_28(v421v1, i, __ret_value)
-    br block2()
-
-    block1():
-    v430v1 = const u64 0
-    v431v1 = get_elem_ptr __ret_value, __ptr u64, v430v1
-    v432v1 = const u64 0
-    store v432v1 to v431v1
-    br block2()
-
-    block2():
-    v435v1 = const unit ()
-    ret () v435v1
-}
-
-
-fn other_index_41(mut v: __ptr { { ptr, u64 }, u64 }, mut i: u64, mut __ret_value: __ptr { u64, ( () | u64 ) }) -> () {
-    local { { ptr, u64 }, u64 } v_
-
-    entry(mut v: __ptr { { ptr, u64 }, u64 }, mut i: u64, mut __ret_value: __ptr { u64, ( () | u64 ) }):
-    v440v1 = get_local __ptr { { ptr, u64 }, u64 }, v_
-    mem_copy_val v440v1, v
-    v442v1 = const u64 1
-    v443v1 = get_elem_ptr v, __ptr u64, v442v1
-    v444v1 = load v443v1
-    v445v1 = cmp lt i v444v1
-    cbr v445v1, block0(), block1()
-
-    block0():
-    v447v1 = const u64 1
-    v448v1 = add i, v447v1
-    v449v1 = call get_28(v440v1, v448v1, __ret_value)
-    br block2()
-
-    block1():
-    v451v1 = const u64 0
-    v452v1 = get_elem_ptr __ret_value, __ptr u64, v451v1
-    v453v1 = const u64 0
-    store v453v1 to v452v1
-    br block2()
-
-    block2():
-    v456v1 = const unit ()
-    ret () v456v1
+    block0(mut v162v1: __ptr { u64, ( () | u64 ) }):
+    mem_copy_val __ret_value, v162v1
+    v205v1 = const unit ()
+    ret () v205v1
 }
