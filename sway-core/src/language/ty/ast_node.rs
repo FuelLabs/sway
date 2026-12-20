@@ -292,11 +292,17 @@ impl TyAstNode {
                     allow_deprecated.exit(token);
                 }
                 TyDecl::ImplSelfOrTrait(decl) => {
-                    let decl = engines.de().get(&decl.decl_id);
-                    for item in decl.items.iter() {
+                    let impl_decl = engines.de().get(&decl.decl_id);
+                    let allow_in_impl = impl_decl.attributes.has_allow_deprecated();
+                    // The typed impl also contains copies of trait-provided bodies and values.
+                    // The block's allowance applies to code written inside the block.
+                    for item in &impl_decl.items {
                         match item {
                             TyTraitItem::Fn(item) => {
                                 let decl = engines.de().get(item.id());
+                                if allow_in_impl && impl_decl.span.contains(&decl.span) {
+                                    continue;
+                                }
                                 let token = allow_deprecated.enter(decl.attributes.clone());
                                 for node in decl.body.contents.iter() {
                                     node.check_deprecated(engines, handler, allow_deprecated);
@@ -306,6 +312,9 @@ impl TyAstNode {
                             TyTraitItem::Constant(item) => {
                                 let decl = engines.de().get(item.id());
                                 if let Some(expr) = decl.value.as_ref() {
+                                    if allow_in_impl && impl_decl.span.contains(&expr.span) {
+                                        continue;
+                                    }
                                     expr.check_deprecated(engines, handler, allow_deprecated);
                                 }
                             }

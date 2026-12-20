@@ -1,0 +1,5 @@
+category = "compile"
+expected_warnings = 1
+
+# check: $()old_api(); // outside the impl
+# nextln: $()Function "old_api" is deprecated.

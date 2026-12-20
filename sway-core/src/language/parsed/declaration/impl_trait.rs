@@ -5,6 +5,7 @@ use crate::{
         DebugWithEngines, EqWithEngines, PartialEqWithEngines, PartialEqWithEnginesContext,
     },
     language::CallPath,
+    transform,
     type_system::GenericArgument,
     Engines, GenericTypeArgument, TypeParameter,
 };
@@ -69,6 +70,7 @@ impl DebugWithEngines for ImplItem {
 #[derive(Debug, Clone)]
 pub struct ImplSelfOrTrait {
     pub is_self: bool,
+    pub attributes: transform::Attributes,
     pub impl_type_parameters: Vec<TypeParameter>,
     pub trait_name: CallPath,
     pub trait_type_arguments: Vec<GenericArgument>,
@@ -84,6 +86,7 @@ impl PartialEqWithEngines for ImplSelfOrTrait {
     fn eq(&self, other: &Self, ctx: &PartialEqWithEnginesContext) -> bool {
         self.impl_type_parameters
             .eq(&other.impl_type_parameters, ctx)
+            && self.attributes == other.attributes
             && self.trait_name == other.trait_name
             && self
                 .trait_type_arguments

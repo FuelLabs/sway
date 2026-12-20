@@ -1,0 +1,8 @@
+[[package]]
+name = "allow_on_impl"
+source = "member"
+dependencies = ["std"]
+
+[[package]]
+name = "std"
+source = "path+from-root-EB3B3C7E4C6175F7"
