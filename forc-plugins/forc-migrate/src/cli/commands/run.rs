@@ -43,7 +43,7 @@ forc_util::cli_examples! {
 
 /// Migrate the project.
 ///
-/// Runs the migration steps and and guides you through the migration process.
+/// Runs the migration steps and guides you through the migration process.
 #[derive(Debug, Parser)]
 pub(crate) struct Command {
     #[clap(flatten)]
