@@ -17,7 +17,7 @@ while IFS= read -r line; do
         test_name="${BASH_REMATCH[1]}"
         gas="${BASH_REMATCH[2]}"
 
-        if [ "$1" = "" ]; then
+        if [ -z "${1:-}" ]; then
             results+=("${current_suite}::${test_name},${gas}")
         else
             results+=("${current_suite}::${test_name},${gas},$1")
@@ -25,4 +25,6 @@ while IFS= read -r line; do
     fi
 done
 
-printf '%s\n' "${results[@]}" | sort
+if (( ${#results[@]} > 0 )); then
+    printf '%s\n' "${results[@]}" | sort
+fi
