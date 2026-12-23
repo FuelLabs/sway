@@ -73,7 +73,7 @@ This is a rough outline of what a contributor's workflow looks like:
   - If the PR becomes out of date, you can use GitHub's 'update branch' button.
   - If there are conflicts, you can merge and resolve them locally. Then push to your PR branch.
     Any changes to the branch will require a re-review.
-- Our CI system (Github Actions) automatically tests all authorized pull requests.
+- Our CI system (GitHub Actions) automatically tests all authorized pull requests.
 - Use Github to merge the PR once approved.
 
 Thanks for your contributions!
