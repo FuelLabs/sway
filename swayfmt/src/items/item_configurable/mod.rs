@@ -1,4 +1,5 @@
 use crate::{
+    comments::{rewrite_with_comments, write_comments},
     config::user_def::FieldAlignment,
     formatter::{
         shape::{ExprKind, LineStyle},
@@ -30,6 +31,9 @@ impl Format for ItemConfigurable {
                 .shape
                 .with_code_line_from(LineStyle::Multiline, ExprKind::default()),
             |formatter| -> Result<(), FormatterError> {
+                // Required for comment formatting
+                let start_len = formatted_code.len();
+
                 // Add configurable token
                 write!(formatted_code, "{}", ConfigurableToken::AS_STR)?;
                 let fields = self.fields.get();
@@ -37,12 +41,19 @@ impl Format for ItemConfigurable {
                 // Handle opening brace
                 Self::open_curly_brace(formatted_code, formatter)?;
 
+                if fields.is_empty() {
+                    write_comments(formatted_code, self.fields.span().into(), formatter)?;
+                }
+
                 formatter.shape.code_line.update_expr_new_line(true);
 
                 // Determine alignment tactic
                 match formatter.config.structures.field_alignment {
                     FieldAlignment::AlignFields(configurable_field_align_threshold) => {
-                        writeln!(formatted_code)?;
+                        // Comments written into an empty block already end with a newline
+                        if !formatted_code.ends_with('\n') {
+                            writeln!(formatted_code)?;
+                        }
                         let configurable_fields = &fields
                             .value_separator_pairs
                             .iter()
@@ -108,6 +119,14 @@ impl Format for ItemConfigurable {
                 }
                 // Handle closing brace
                 Self::close_curly_brace(formatted_code, formatter)?;
+
+                rewrite_with_comments::<ItemConfigurable>(
+                    formatter,
+                    self.span(),
+                    self.leaf_spans(),
+                    formatted_code,
+                    start_len,
+                )?;
 
                 Ok(())
             },

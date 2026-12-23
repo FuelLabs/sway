@@ -1311,6 +1311,61 @@ fn storage_comments() {
 }
 
 #[test]
+fn configurable_comments() {
+    check(
+        indoc! {r#"
+        contract;
+
+        configurable {
+            // Before the first field
+            ONE: u64=1, // Trailing
+            // Between fields
+            TWO: u64 = /* Inlined */ 2,
+            THREE: u64 = 3
+            // After the last field
+        }
+        "#},
+        indoc! {r#"
+        contract;
+
+        configurable {
+            // Before the first field
+            ONE: u64 = 1, // Trailing
+            // Between fields
+            TWO: u64 = /* Inlined */ 2,
+            THREE: u64 = 3,
+            // After the last field
+        }
+        "#},
+    );
+}
+
+#[test]
+fn comments_empty_configurable() {
+    let unformatted = indoc! {r#"
+        contract;
+
+        configurable {
+        // First comment
+            // ONE: u64 = 1,
+        }
+    "#};
+    let expected = indoc! {r#"
+        contract;
+
+        configurable {
+            // First comment
+            // ONE: u64 = 1,
+        }
+    "#};
+    check(unformatted, expected);
+
+    let mut formatter = Formatter::default();
+    formatter.config.structures.field_alignment = FieldAlignment::AlignFields(20);
+    check_with_formatter(unformatted, expected, &mut formatter);
+}
+
+#[test]
 fn trait_comments() {
     check(
         indoc! {r#"
