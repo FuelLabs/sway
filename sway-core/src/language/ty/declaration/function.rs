@@ -911,6 +911,13 @@ pub enum TyFunctionSigTypeParameter {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TyFunctionSig {
+    /// The type that the function is implemented for, or `None` for module functions.
+    ///
+    /// The body of an associated function can depend on this type even if none of the
+    /// other types in the signature mention it. E.g., a provided trait function
+    /// `fn f() -> u64 { Self::g() }` has the same parameters and return type for all of
+    /// the types that implement the trait, but calls a different `g` for each of them.
+    pub implementing_for: Option<TypeId>,
     pub return_type: TypeId,
     pub parameters: Vec<TypeId>,
     pub type_parameters: Vec<TyFunctionSigTypeParameter>,
@@ -940,9 +947,14 @@ impl DebugWithEngines for TyFunctionSig {
                     .join(", "),
             )
         };
+        let self_str = match self.implementing_for {
+            Some(type_id) => format!("<{}>::", engines.help_out(type_id)),
+            None => "".to_string(),
+        };
         write!(
             f,
-            "fn{}({}) -> {}",
+            "{}fn{}({}) -> {}",
+            self_str,
             tp_str,
             self.parameters
                 .iter()
@@ -957,6 +969,7 @@ impl DebugWithEngines for TyFunctionSig {
 impl TyFunctionSig {
     pub fn from_fn_decl(fn_decl: &TyFunctionDecl) -> Self {
         Self {
+            implementing_for: fn_decl.implementing_for,
             return_type: fn_decl.return_type.type_id,
             parameters: fn_decl
                 .parameters
@@ -981,8 +994,11 @@ impl TyFunctionSig {
     }
 
     pub fn is_concrete(&self, engines: &Engines) -> bool {
-        self.return_type
-            .is_concrete(engines, TreatNumericAs::Concrete)
+        self.implementing_for
+            .is_none_or(|type_id| type_id.is_concrete(engines, TreatNumericAs::Concrete))
+            && self
+                .return_type
+                .is_concrete(engines, TreatNumericAs::Concrete)
             && self
                 .parameters
                 .iter()
@@ -1024,8 +1040,13 @@ impl TyFunctionSig {
                     .join(", "),
             )
         };
+        let self_str = match self.implementing_for {
+            Some(type_id) => format!("<{}>::", type_id.get_type_str(engines)),
+            None => "".to_string(),
+        };
         format!(
-            "fn{}({}) -> {}",
+            "{}fn{}({}) -> {}",
+            self_str,
             tp_str,
             self.parameters
                 .iter()
