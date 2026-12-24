@@ -73,9 +73,33 @@ where
     }
 }
 
+// A trait whose provided associated functions have the same signature for all of the
+// implementing types, but depend on the `Self` type in their bodies.
+trait Code {
+    const BASE: u64;
+    fn code() -> u64;
+} {
+    // A provided associated function calling an interface associated function.
+    fn self_code() -> u64 {
+        Self::code()
+    }
+    // The same, but with a parameter.
+    fn self_code_plus(x: u64) -> u64 {
+        Self::code() + x
+    }
+    // A provided associated function using an associated constant.
+    fn self_base() -> u64 {
+        Self::BASE
+    }
+}
+
 struct A {}
 struct B {}
 struct C {}
+#[allow(dead_code)]
+struct Wrapper<T> {
+    value: T,
+}
 
 impl Describe for A {
     fn value(self) -> u64 {
@@ -152,6 +176,35 @@ impl Lookup<B> for C {
     }
 }
 
+impl Code for A {
+    const BASE: u64 = 1;
+    fn code() -> u64 {
+        100
+    }
+}
+
+impl Code for B {
+    const BASE: u64 = 2;
+    fn code() -> u64 {
+        200
+    }
+}
+
+// Two instances of the same generic type.
+impl Code for Wrapper<u64> {
+    const BASE: u64 = 3;
+    fn code() -> u64 {
+        300
+    }
+}
+
+impl Code for Wrapper<bool> {
+    const BASE: u64 = 4;
+    fn code() -> u64 {
+        400
+    }
+}
+
 // The provided methods called here are resolved through the trait declaration's
 // items, based on the trait constraint.
 fn describe_of<T>(t: T) -> u64
@@ -196,6 +249,13 @@ where
     T: Lookup<U>,
 {
     T::double_default_key()
+}
+
+fn self_code_of<T>() -> u64
+where
+    T: Code,
+{
+    T::self_code()
 }
 
 fn main() -> u64 {
@@ -258,6 +318,28 @@ fn main() -> u64 {
     assert(<A as Describe>::describe(a) == 10);
     assert(<B as Describe>::describe_scaled(b) == 200);
     assert(<B as Lookup<A>>::double_default_key() == 100);
+
+    // Provided associated functions that only differ in the `Self` type.
+    assert(A::self_code() == 100);
+    assert(B::self_code() == 200);
+    assert(Wrapper::<u64>::self_code() == 300);
+    assert(Wrapper::<bool>::self_code() == 400);
+
+    assert(A::self_code_plus(1) == 101);
+    assert(B::self_code_plus(1) == 201);
+
+    assert(A::self_base() == 1);
+    assert(B::self_base() == 2);
+    assert(Wrapper::<u64>::self_base() == 3);
+    assert(Wrapper::<bool>::self_base() == 4);
+
+    assert(<A as Code>::self_code() == 100);
+    assert(<B as Code>::self_code() == 200);
+
+    assert(self_code_of::<A>() == 100);
+    assert(self_code_of::<B>() == 200);
+    assert(self_code_of::<Wrapper<u64>>() == 300);
+    assert(self_code_of::<Wrapper<bool>>() == 400);
 
     42
 }
